@@ -28,3 +28,6 @@ jobs:
           NEXA_KEY: ${{ secrets.NEXA_KEY }}
           PEMBAYARAN_TEXT: ${{ secrets.PEMBAYARAN_TEXT }}
           PRODUK_JSON: ${{ secrets.PRODUK_JSON }}
+          STORE_NAME: ${{ secrets.STORE_NAME }}
+          BANNER_URL: ${{ secrets.BANNER_URL }}
+          ANIMATION_URL: ${{ secrets.ANIMATION_URL }}
