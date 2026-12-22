@@ -1,0 +1,1214 @@
+"""
+Bot Telegram: BIMZZ Tools (Nexa API) dengan sistem saldo + Admin Panel
+Library: python-telegram-bot >= 22.7, aiohttp
+
+Environment variable (simpan di GitHub Secrets / hosting, jangan di kode):
+  BOT_TOKEN                  token dari @BotFather                       (wajib)
+  ADMIN_ID                   ID Telegram pemilik (owner) bot, angka      (wajib)
+  ADMIN_USERNAME             username admin tanpa @ (untuk tombol)       (disarankan)
+  UPSTASH_REDIS_REST_URL     URL database Upstash Redis                  (wajib di GitHub Actions)
+  UPSTASH_REDIS_REST_TOKEN   token database Upstash Redis                (wajib di GitHub Actions)
+  NEXA_KEY                   API key Nexa (untuk /suno)                  (opsional)
+  BIAYA_TOOL                 saldo per pemakaian tool, bawaan 1          (opsional)
+  ADMIN_GRATIS               admin bebas saldo, bawaan true              (opsional)
+  STORE_NAME, BANNER_URL, ANIMATION_URL, EFFECT_ID                       (opsional)
+"""
+import asyncio
+import html
+import io
+import json
+import logging
+import os
+import re
+import time
+from datetime import datetime
+from urllib.parse import urlparse
+
+import aiohttp
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler,
+    CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("bot")
+
+_here = os.path.dirname(os.path.abspath(__file__))
+
+TOKEN = os.environ["BOT_TOKEN"]
+ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)  # owner bot
+if not ADMIN_ID:
+    raise SystemExit("ADMIN_ID wajib diisi (ID Telegram pemilik bot).")
+ADMIN_USERNAME = (os.environ.get("ADMIN_USERNAME") or "username_admin").lstrip("@")
+NEXA_KEY = os.environ.get("NEXA_KEY", "")
+STORE_NAME = os.environ.get("STORE_NAME") or "BZ STORE"
+BANNER_URL = os.environ.get("BANNER_URL", "").strip()          # link gambar banner (opsional)
+ANIMATION_URL = os.environ.get("ANIMATION_URL", "").strip()    # link GIF/MP4 animasi (opsional)
+EFFECT_ID = os.environ.get("EFFECT_ID") or "5046509860389126442"  # efek konfeti 🎉 (chat pribadi)
+UPSTASH_URL = (os.environ.get("UPSTASH_REDIS_REST_URL") or "").strip().rstrip("/")
+UPSTASH_TOKEN = (os.environ.get("UPSTASH_REDIS_REST_TOKEN") or "").strip()
+BIAYA_TOOL = max(0, int(os.environ.get("BIAYA_TOOL") or 1))
+ADMIN_GRATIS = (os.environ.get("ADMIN_GRATIS") or "true").strip().lower() in ("1", "true", "ya", "yes")
+
+API = "https://api.nexadev.my.id"
+COOLDOWN = 5            # detik jeda antar pemakaian tool per pengguna
+TIMEOUT = 120           # detik, batas waktu request ke API
+MAX_UPLOAD = 49 * 1024 * 1024  # batas upload bot Telegram (50 MB)
+
+
+# ======================================================================
+# PENYIMPANAN DATA (user, admin, saldo)
+#   - Upstash Redis (REST): data permanen, wajib kalau bot dijalankan di GitHub Actions
+#   - File lokal data.json: hanya untuk uji coba / hosting dengan disk permanen
+# ======================================================================
+K_USERS, K_ADMINS, K_SALDO, K_INFO = "bz:users", "bz:admins", "bz:saldo", "bz:info"
+
+
+class RedisStore:
+    name = "Upstash Redis"
+
+    def __init__(self, url, token):
+        self.url, self.token = url, token
+        self._session = None
+
+    async def cmd(self, *args):
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                headers={"Authorization": f"Bearer {self.token}"},
+                timeout=aiohttp.ClientTimeout(total=15))
+        async with self._session.post(self.url, json=[str(a) for a in args]) as r:
+            data = await r.json(content_type=None)
+        if not isinstance(data, dict):
+            raise RuntimeError("respons database tidak valid")
+        if data.get("error"):
+            raise RuntimeError(data["error"])
+        return data.get("result")
+
+    async def sismember(self, k, m):
+        return bool(await self.cmd("SISMEMBER", k, m))
+
+    async def sadd(self, k, m):
+        await self.cmd("SADD", k, m)
+
+    async def srem(self, k, m):
+        await self.cmd("SREM", k, m)
+
+    async def smembers(self, k):
+        return set(await self.cmd("SMEMBERS", k) or [])
+
+    async def hget(self, k, f):
+        return await self.cmd("HGET", k, f)
+
+    async def hset(self, k, f, v):
+        await self.cmd("HSET", k, f, v)
+
+    async def hincrby(self, k, f, n):
+        return int(await self.cmd("HINCRBY", k, f, n))
+
+    async def hgetall(self, k):
+        flat = await self.cmd("HGETALL", k) or []
+        return dict(zip(flat[::2], flat[1::2]))
+
+
+class LocalStore:
+    name = "File lokal (data.json)"
+
+    def __init__(self, path):
+        self.path = path
+        self.sets, self.hashes = {}, {}
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+                self.sets = {k: set(v) for k, v in d.get("sets", {}).items()}
+                self.hashes = d.get("hashes", {})
+            except Exception as e:
+                log.error("gagal membaca %s: %s", path, e)
+
+    def _save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"sets": {k: sorted(v) for k, v in self.sets.items()},
+                       "hashes": self.hashes}, f)
+        os.replace(tmp, self.path)
+
+    async def sismember(self, k, m):
+        return str(m) in self.sets.get(k, set())
+
+    async def sadd(self, k, m):
+        self.sets.setdefault(k, set()).add(str(m))
+        self._save()
+
+    async def srem(self, k, m):
+        self.sets.setdefault(k, set()).discard(str(m))
+        self._save()
+
+    async def smembers(self, k):
+        return set(self.sets.get(k, set()))
+
+    async def hget(self, k, f):
+        return self.hashes.get(k, {}).get(str(f))
+
+    async def hset(self, k, f, v):
+        self.hashes.setdefault(k, {})[str(f)] = str(v)
+        self._save()
+
+    async def hincrby(self, k, f, n):
+        h = self.hashes.setdefault(k, {})
+        v = int(h.get(str(f), 0)) + int(n)
+        h[str(f)] = str(v)
+        self._save()
+        return v
+
+    async def hgetall(self, k):
+        return dict(self.hashes.get(k, {}))
+
+
+class Store:
+    def __init__(self, backend):
+        self.b = backend
+        self._cache = {}
+        self._seen = {}
+
+    async def _memo(self, kind, uid, fn):
+        now = time.monotonic()
+        hit = self._cache.get((kind, uid))
+        if hit and hit[0] > now:
+            return hit[1]
+        val = await fn()
+        self._cache[(kind, uid)] = (now + 30, val)
+        return val
+
+    # --- akses ---
+    async def is_admin(self, uid):
+        if uid == ADMIN_ID:
+            return True
+        return await self._memo("a", uid, lambda: self.b.sismember(K_ADMINS, uid))
+
+    async def is_user(self, uid):
+        return await self._memo("u", uid, lambda: self.b.sismember(K_USERS, uid))
+
+    async def allowed(self, uid):
+        return await self.is_admin(uid) or await self.is_user(uid)
+
+    async def add_user(self, uid, saldo=0):
+        await self.b.sadd(K_USERS, uid)
+        if saldo:
+            await self.b.hincrby(K_SALDO, uid, saldo)
+        self._cache.clear()
+
+    async def del_user(self, uid):
+        await self.b.srem(K_USERS, uid)
+        self._cache.clear()
+
+    async def add_admin(self, uid):
+        await self.b.sadd(K_ADMINS, uid)
+        await self.b.sadd(K_USERS, uid)
+        self._cache.clear()
+
+    async def del_admin(self, uid):
+        await self.b.srem(K_ADMINS, uid)
+        self._cache.clear()
+
+    # --- saldo ---
+    async def saldo(self, uid):
+        return int(await self.b.hget(K_SALDO, uid) or 0)
+
+    async def add_saldo(self, uid, n):
+        r = await self.b.hincrby(K_SALDO, uid, n)
+        if r < 0:  # saldo tidak boleh minus
+            await self.b.hset(K_SALDO, uid, 0)
+            r = 0
+        return r
+
+    async def charge(self, uid, n):
+        """Potong saldo secara atomik. False kalau saldo tidak cukup."""
+        if n <= 0:
+            return True
+        r = await self.b.hincrby(K_SALDO, uid, -n)
+        if r < 0:
+            await self.b.hincrby(K_SALDO, uid, n)
+            return False
+        return True
+
+    async def refund(self, uid, n):
+        if n > 0:
+            await self.b.hincrby(K_SALDO, uid, n)
+
+    # --- info & daftar ---
+    async def touch(self, user):
+        val = (user.full_name or "", user.username or "")
+        if self._seen.get(user.id) != val:
+            await self.b.hset(K_INFO, user.id, json.dumps({"n": val[0], "u": val[1]}, ensure_ascii=False))
+            self._seen[user.id] = val
+
+    async def counts(self):
+        return len(await self.b.smembers(K_USERS)), len(await self.b.smembers(K_ADMINS))
+
+    async def list_users(self):
+        users = await self.b.smembers(K_USERS)
+        admins = await self.b.smembers(K_ADMINS)
+        ids = users | admins | {str(ADMIN_ID)}
+        info = await self.b.hgetall(K_INFO)
+        sal = await self.b.hgetall(K_SALDO)
+        rows = []
+        for i in sorted(ids, key=int):
+            try:
+                d = json.loads(info.get(i) or "{}")
+            except ValueError:
+                d = {}
+            rows.append((int(i), d.get("n", ""), d.get("u", ""),
+                         int(sal.get(i) or 0), (i in admins) or int(i) == ADMIN_ID))
+        return rows
+
+
+def make_store():
+    if UPSTASH_URL and UPSTASH_TOKEN:
+        return Store(RedisStore(UPSTASH_URL, UPSTASH_TOKEN))
+    path = os.environ.get("DATA_FILE") or os.path.join(_here, "data.json")
+    return Store(LocalStore(path))
+
+
+store = make_store()
+
+
+# ======================================================================
+# BAGIAN TOOLS (diambil dari katalog BIMZZ Tools)
+# T(kategori, path, field, jenis_output, deskripsi, **opsi)
+#   out : img = gambar | media = gambar/video biner | json = respons JSON
+#   field yang punya nilai bawaan boleh dikosongkan oleh pengguna
+#   Input gambar harus berupa LINK gambar (https://...)
+# ======================================================================
+def _today():
+    d = datetime.now()
+    return f"{d.day:02d}/{d.month:02d}/{d.year}"
+
+
+def _hm(sep):
+    return lambda: datetime.now().strftime(f"%H{sep}%M")
+
+
+def T(cat, path, fields, out, desc, **kw):
+    return dict(cat=cat, path=path, fields=fields, out=out, desc=desc, **kw)
+
+
+TOOLS = {
+    # ---- Generator ----
+    "fakeffsolo": T("Generator", "/fakeff", ["usn"], "img", "Fake FF Solo"),
+    "fakeffduo": T("Generator", "/fakeffduo", ["nickname1", "nickname2"], "img", "Fake FF Duo"),
+    "fakeff4": T("Generator", "/api/fakeff4/", ["nickname1", "nickname2", "nickname3", "nickname4"], "img", "Fake FF Lobby 4"),
+    "fakeff5": T("Generator", "/api/fakeff5/", ["nickname1", "nickname2", "nickname3", "nickname4", "nickname5"], "img", "Fake FF Lobby 5"),
+    "musiccard": T("Generator", "/api/musiccard/", ["lagu", "artis"], "media", "Music Card (video)"),
+    "wmp1": T("Generator", "/wmp1", ["text"], "img", "WMP 1 (teks dipisah tanda /)", slash=True),
+    "wmp2": T("Generator", "/wmp2", ["text"], "img", "WMP 2 (teks dipisah tanda /)", slash=True),
+    "nokia": T("Generator", "/nokia", ["text", "from", "date", "time", "title"], "img", "Nokia",
+               defaults={"from": lambda: "nexa", "date": _today, "time": _hm(":"), "title": lambda: "nexa"}),
+    "iqc": T("Generator", "/api/canvas/iqc", ["text"], "img", "IQC"),
+    "iqcdark": T("Generator", "/iqc-dark", ["text", "time", "url"], "img", "IQC Dark (url = link foto profil)",
+                 defaults={"time": _hm(".")}),
+    "ttqc": T("Generator", "/ttqc", ["url", "name", "text"], "img", "TTQC (url = link foto profil)"),
+    "fakecall": T("Generator", "/fakecall", ["ppurl", "name", "duration"], "img", "Fake Call (ppurl = link foto profil)"),
+    "igstory": T("Generator", "/igstory-img", ["photo", "avatar", "usn", "name"], "img", "Instagram Story (photo & avatar = link gambar)"),
+    "toqr": T("Generator", "/tools/toqr", ["url"], "img", "Teks/URL jadi QR"),
+    # ---- Downloader ----
+    "tiktok": T("Downloader", "/api/snaptik/", ["url"], "json", "Download TikTok", kind="media"),
+    "ig": T("Downloader", "/api/sanapsave", ["url"], "json", "Download Instagram", kind="media"),
+    "capcut": T("Downloader", "/api/capcut", ["url"], "json", "Download CapCut", kind="media"),
+    "spotify": T("Downloader", "/api/spotify", ["url"], "json", "Download Spotify", kind="media"),
+    "applemusic": T("Downloader", "/api/applemusic", ["url"], "json", "Download Apple Music", kind="media"),
+    "soundcloud": T("Downloader", "/api/soundcloud/", ["url"], "json", "Download SoundCloud", kind="media"),
+    "mediafire": T("Downloader", "/api/mediafire", ["url"], "json", "Download MediaFire", kind="media"),
+    "pinterest": T("Downloader", "/api/pin", ["url"], "json", "Download Pinterest", kind="media"),
+    # ---- Stalker (info profil publik) ----
+    "ff": T("Stalker", "/api/ff", ["id"], "json", "Info akun Free Fire (UID)", kind="profile"),
+    "roblox": T("Stalker", "/api/roblox", ["username"], "json", "Info akun Roblox", kind="profile"),
+    "igstalk": T("Stalker", "/api/instagramstalker", ["username"], "json", "Info akun Instagram", kind="profile"),
+    # ---- Tools ----
+    "removebg": T("Tools", "/tools/remove/", ["url"], "img", "Hapus background (url = link gambar)"),
+    "pngtojpg": T("Tools", "/api/pngtojpg/", ["url"], "img", "PNG ke JPG (url = link gambar)"),
+    "toascii": T("Tools", "/api/toascli/", ["url"], "media", "MP4 ke ASCII (url = link video)"),
+    "fotoascii": T("Tools", "/api/pngtoascli/", ["url"], "media", "Foto ke ASCII (url = link foto)"),
+    "fotolive": T("Tools", "/api/fotolive/", ["url"], "media", "Foto Live (url = link video MP4)"),
+    "wink": T("Tools", "/api/wink", ["url"], "json", "Wink HD (url = link gambar)", kind="media"),
+    "autotrace": T("Tools", "/api/autotrace/", ["url"], "json", "Auto Trace Alight Motion", kind="media"),
+    "ampreset": T("Tools", "/api/ampreset", ["url"], "json", "AM Preset (link TikTok)", kind="media"),
+    # ---- AI ----
+    "ai": T("AI", "/ai/chatgptpro", ["q"], "json", "Tanya ChatGPT Pro", kind="chat"),
+    "suno": T("AI", "/api/suno/", ["prompt", "title", "style", "instrument"], "json",
+              "Buat lagu AI (butuh NEXA_KEY)", kind="media", needkey=True, timeout=300,
+              defaults={"title": lambda: "lagu", "style": lambda: "pop", "instrument": lambda: "false"}),
+    # ---- Islami ----
+    "quran": T("Islami", "/api/quranaudio/", ["surah"], "json", "Quran audio (nomor surat 1-114)",
+               kind="media", extra={"mode": "full"}, alias={"surah": "surat"}),
+    # ---- Info ----
+    "gempa": T("Info", "/tools/infogempa/", [], "json", "Info gempa terbaru", kind="gempa"),
+    "detiknews": T("Info", "/api/detiknews", [], "json", "Berita Detik terbaru", kind="news"),
+    "detik": T("Info", "/api/detik", ["query"], "json", "Cari berita Detik", kind="news"),
+    "ffnews": T("Info", "/berita/ffnews/", [], "json", "Berita Free Fire", kind="news"),
+    # ---- Hiburan ----
+    "soundeffect": T("Hiburan", "/api/soundeffect", ["q"], "json", "Cari sound effect", kind="media"),
+    "randompap": T("Hiburan", "/api/random/pap", [], "media", "Foto random"),
+    "randomanime": T("Hiburan", "/api/random/anime", [], "media", "Anime random"),
+}
+CATS = ["Generator", "Downloader", "Stalker", "Tools", "AI", "Islami", "Info", "Hiburan"]
+
+# ======================================================================
+# Utilitas
+# ======================================================================
+_last_use = {}
+
+
+def cooldown_ok(uid):
+    now = time.monotonic()
+    if now - _last_use.get(uid, 0) < COOLDOWN:
+        return False
+    _last_use[uid] = now
+    return True
+
+
+def usage(cmd):
+    t = TOOLS[cmd]
+    defs = t.get("defaults", {})
+    if not t["fields"]:
+        return f"/{cmd}"
+    parts = [f"[{f}]" if f in defs else f"<{f}>" for f in t["fields"]]
+    sep = " | " if len(parts) > 1 else " "
+    return f"/{cmd} " + sep.join(parts)
+
+
+def chunks(text, n=4000):
+    for i in range(0, len(text), n):
+        yield text[i:i + n]
+
+
+def norm_input(field, value):
+    value = value.strip()
+    if field == "username":  # terima @username atau link profil Instagram
+        if "instagram.com/" in value:
+            value = re.sub(r"^https?://(www\.)?instagram\.com/", "", value)
+            value = re.split(r"[/?#\s]", value)[0]
+        value = value.lstrip("@").split()[0]
+    return value
+
+
+def parse_args(cmd, raw):
+    """Kembalikan (params, error)."""
+    t = TOOLS[cmd]
+    fields = t["fields"]
+    defs = t.get("defaults", {})
+    if not fields:
+        return {}, None
+    if len(fields) == 1:
+        parts = [raw.strip()]
+    else:
+        parts = [p.strip() for p in raw.split("|")]
+    params = {}
+    for i, f in enumerate(fields):
+        v = parts[i] if i < len(parts) else ""
+        if not v and f in defs:
+            v = defs[f]()
+        if not v:
+            return None, f"Data kurang: <{f}> belum diisi.\nContoh:\n{usage(cmd)}"
+        v = norm_input(f, v)
+        if t.get("slash") and f == "text":
+            v = v.replace("/", "|")
+        params[f] = v
+    for k, v in t.get("extra", {}).items():
+        params[k] = v
+    for k, a in t.get("alias", {}).items():
+        if k in params:
+            params[a] = params[k]
+    if t.get("needkey"):
+        if not NEXA_KEY:
+            return None, "Fitur ini belum aktif (API key belum diisi admin)."
+        params["key"] = NEXA_KEY
+    return params, None
+
+
+URL_RE = re.compile(r'https?://[^\s"\'<>\\]+')
+IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+VID_EXT = {".mp4", ".mov", ".webm", ".mkv"}
+AUD_EXT = {".mp3", ".m4a", ".ogg", ".wav", ".aac"}
+
+
+def classify(url, hint=""):
+    path = urlparse(url).path.lower()
+    ext = os.path.splitext(path)[1]
+    h = hint.lower()
+    if ext in IMG_EXT:
+        return "image"
+    if ext in VID_EXT:
+        return "video"
+    if ext in AUD_EXT:
+        return "audio"
+    if re.search(r"mp3|audio|m4a|sf=mp3", h + url.lower()):
+        return "audio"
+    if re.search(r"mp4|video", h):
+        return "video"
+    if re.search(r"image|photo|foto|jpg|png", h):
+        return "image"
+    return "file"
+
+
+def collect_urls(obj, hint="", out=None, seen=None):
+    """Telusuri JSON, kumpulkan semua URL beserta petunjuk jenisnya."""
+    out = [] if out is None else out
+    seen = set() if seen is None else seen
+    if isinstance(obj, dict):
+        h = " ".join(str(obj.get(k, "")) for k in ("type", "label", "name", "format", "quality") if isinstance(obj.get(k), str))
+        for k, v in obj.items():
+            collect_urls(v, f"{hint} {k} {h}", out, seen)
+    elif isinstance(obj, list):
+        for v in obj:
+            collect_urls(v, hint, out, seen)
+    elif isinstance(obj, str):
+        for u in URL_RE.findall(obj):
+            u = u.rstrip(".,)")
+            if u not in seen:
+                seen.add(u)
+                out.append((u, classify(u, hint), hint))
+    return out
+
+
+async def http_get(url, params=None, timeout=TIMEOUT):
+    async with aiohttp.ClientSession() as s:
+        async with s.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+            ctype = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            body = await r.read()
+            return r.status, ctype, body
+
+
+async def download_bytes(url):
+    async with aiohttp.ClientSession() as s:
+        async with s.get(url, timeout=aiohttp.ClientTimeout(total=TIMEOUT),
+                         headers={"User-Agent": "Mozilla/5.0"}) as r:
+            r.raise_for_status()
+            size = int(r.headers.get("Content-Length", 0) or 0)
+            if size > MAX_UPLOAD:
+                raise ValueError("file terlalu besar")
+            data = await r.read()
+            if len(data) > MAX_UPLOAD:
+                raise ValueError("file terlalu besar")
+            return data
+
+
+async def send_media(update, kind, url, caption=None):
+    """Kirim by URL; kalau gagal, unduh lalu upload; kalau gagal juga, kirim link."""
+    msg = update.effective_message
+    senders = {"image": msg.reply_photo, "video": msg.reply_video, "audio": msg.reply_audio}
+    send = senders.get(kind, msg.reply_document)
+    try:
+        await send(url, caption=caption)
+        return
+    except Exception as e:
+        log.info("kirim via URL gagal (%s), coba unduh", e)
+    try:
+        data = await download_bytes(url)
+        name = os.path.basename(urlparse(url).path) or "file"
+        await send(io.BytesIO(data), caption=caption, **({"filename": name} if send is msg.reply_document else {}))
+        return
+    except Exception as e:
+        log.info("upload gagal (%s), kirim link", e)
+    await msg.reply_text(f"{caption + chr(10) if caption else ''}🔗 {url}")
+
+
+def flat_lines(obj, prefix="", depth=0, out=None):
+    out = [] if out is None else out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, (dict, list)):
+                if depth < 2:
+                    flat_lines(v, f"{prefix}{k}.", depth + 1, out)
+            elif v not in (None, "", False) and not (isinstance(v, str) and v.startswith("http")):
+                out.append(f"{prefix}{k}: {v}")
+    elif isinstance(obj, list) and obj and not isinstance(obj[0], (dict, list)):
+        out.append(f"{prefix.rstrip('.')}: {', '.join(map(str, obj[:10]))}")
+    return out
+
+
+def api_error(j):
+    if isinstance(j, dict) and (j.get("status") is False or j.get("ok") is False):
+        m = j.get("result") or j.get("message") or j.get("error") or j.get("msg")
+        return m if isinstance(m, str) and m else "Permintaan gagal."
+    return None
+
+
+# ======================================================================
+# Handler tools
+# ======================================================================
+async def tool_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    cmd = msg.text.split()[0][1:].split("@")[0].lower()
+    t = TOOLS.get(cmd)
+    if not t:
+        return
+    raw = " ".join(ctx.args)
+    params, err = parse_args(cmd, raw)
+    if err:
+        await msg.reply_text(err)
+        return
+    uid = update.effective_user.id
+    if not cooldown_ok(uid):
+        await msg.reply_text(f"⏳ Tunggu {COOLDOWN} detik sebelum memakai tool lagi.")
+        return
+
+    # --- saldo: admin bebas biaya (ADMIN_GRATIS), user biasa dipotong BIAYA_TOOL ---
+    try:
+        biaya = 0 if (ADMIN_GRATIS and await store.is_admin(uid)) else BIAYA_TOOL
+        if biaya and not await store.charge(uid, biaya):
+            sisa = await store.saldo(uid)
+            await msg.reply_text(
+                f"❌ Saldo tidak cukup (sisa: {sisa}, butuh: {biaya}).\n"
+                f"Hubungi @{ADMIN_USERNAME} untuk isi saldo.")
+            return
+    except Exception as e:
+        log.error("saldo error: %s", e)
+        await msg.reply_text("⚠️ Database sedang gangguan, coba lagi sebentar.")
+        return
+
+    wait = await msg.reply_text("⏳ Memproses...")
+    try:
+        status, ctype, body = await http_get(API + t["path"], params, t.get("timeout", TIMEOUT))
+
+        # --- respons biner (gambar/video/audio langsung) ---
+        if ctype.startswith(("image/", "video/", "audio/")):
+            if status >= 400:
+                raise RuntimeError(f"HTTP {status}")
+            kind = ctype.split("/")[0]
+            if len(body) > MAX_UPLOAD:
+                raise RuntimeError("hasil terlalu besar untuk dikirim")
+            bio = io.BytesIO(body)
+            if kind == "image" and ctype != "image/gif":
+                await msg.reply_photo(bio)
+            elif kind == "image":
+                await msg.reply_animation(bio)
+            elif kind == "video":
+                await msg.reply_video(bio)
+            else:
+                await msg.reply_audio(bio)
+            await wait.delete()
+            await sisa_info(msg, uid, biaya)
+            return
+
+        # --- respons teks/JSON ---
+        text = body.decode("utf-8", "replace")
+        try:
+            j = json.loads(text)
+        except ValueError:
+            raise RuntimeError(f"Respons tidak valid (HTTP {status})")
+        e = api_error(j)
+        if e or status >= 400:
+            raise RuntimeError(e or f"HTTP {status}")
+
+        await wait.delete()
+        await render_json(update, t, j)
+        await sisa_info(msg, uid, biaya)
+    except Exception as e:
+        log.warning("tool %s gagal: %s", cmd, e)
+        try:
+            await store.refund(uid, biaya)  # gagal = saldo dikembalikan
+        except Exception as e2:
+            log.error("refund gagal: %s", e2)
+        try:
+            await wait.edit_text(f"❌ Gagal: {e}" + ("\n💰 Saldo dikembalikan." if biaya else ""))
+        except Exception:
+            pass
+
+
+async def render_json(update, t, j):
+    msg = update.effective_message
+    kind = t.get("kind", "media")
+
+    if kind == "chat":
+        d = j.get("data")
+        if isinstance(d, dict):
+            d = d.get("message") or d.get("text") or d.get("answer") or d.get("result")
+        ans = d or j.get("message") or j.get("result") or json.dumps(j, ensure_ascii=False)
+        for c in chunks(str(ans)):
+            await msg.reply_text(c)
+        return
+
+    if kind == "news":
+        items = j.get("data") or j.get("result") or j.get("articles") or []
+        if isinstance(items, dict):
+            items = items.get("data") or []
+        lines = []
+        for x in items[:10]:
+            if isinstance(x, dict):
+                title = x.get("title") or x.get("alt") or ""
+                link = x.get("url") or x.get("link") or ""
+                if title and link:
+                    lines.append(f"• {title}\n{link}")
+        await msg.reply_text("\n\n".join(lines) if lines else "Tidak ada berita.",
+                             disable_web_page_preview=True)
+        return
+
+    if kind == "gempa":
+        e = j.get("earthquake") or j.get("gempa") or j.get("data") or j.get("result") or j
+        if isinstance(e, list):
+            e = e[0] if e else {}
+        lines = flat_lines(e)[:25]
+        await msg.reply_text("🌋 Info Gempa\n" + "\n".join(lines) if lines else "Data tidak tersedia.")
+        return
+
+    urls = collect_urls(j)
+
+    if kind == "profile":
+        lines = flat_lines(j.get("data") or j.get("result") or j.get("profile") or j)[:40]
+        pic = next((u for u, k, h in urls if k == "image" and re.search(r"avatar|photo|pp|profile", h + u, re.I)), None) \
+            or next((u for u, k, h in urls if k == "image"), None)
+        text = "\n".join(lines) or "Data tidak ditemukan."
+        if pic:
+            try:
+                await msg.reply_photo(pic, caption=text[:1000])
+                if len(text) > 1000:
+                    await msg.reply_text(text[1000:5000])
+                return
+            except Exception:
+                pass
+        for c in chunks(text):
+            await msg.reply_text(c)
+        return
+
+    # default: kirim media dari link yang ditemukan di JSON
+    if not urls:
+        txt = json.dumps(j, ensure_ascii=False, indent=1)
+        await msg.reply_text(txt[:3500])
+        return
+    media = [x for x in urls if x[1] in ("video", "audio", "image")]
+    others = [x for x in urls if x[1] == "file"]
+    sent = 0
+    for u, k, _ in media[:3]:
+        await send_media(update, k, u)
+        sent += 1
+    rest = media[3:] + others
+    if rest:
+        extra = "\n".join(f"🔗 {u}" for u, _, _ in rest[:8])
+        await msg.reply_text(("Link lain:\n" if sent else "Hasil:\n") + extra,
+                             disable_web_page_preview=True)
+
+
+# ======================================================================
+# Tampilan: tombol, menu, sambutan
+# ======================================================================
+def btn(text, cb=None, url=None, style=None):
+    """Tombol inline. style: primary (biru), success (hijau), danger (merah)."""
+    if not style:
+        return InlineKeyboardButton(text, callback_data=cb, url=url)
+    try:
+        return InlineKeyboardButton(text, callback_data=cb, url=url, style=style)
+    except TypeError:  # python-telegram-bot lama: kirim lewat api_kwargs
+        return InlineKeyboardButton(text, callback_data=cb, url=url, api_kwargs={"style": style})
+
+
+def back(to="menu"):
+    return [btn("⬅️ Kembali", cb=to)]
+
+
+def menu_utama(is_admin=False):
+    rows = [
+        [btn("🧰 Tools", cb="tools", style="primary"),
+         btn("💰 Saldo Saya", cb="saldo", style="success")],
+        [btn("📖 Cara Pakai", cb="bantuan", style="primary")],
+    ]
+    if is_admin:
+        rows.append([btn("🛡 Admin Panel", cb="adm:panel", style="primary")])
+    rows.append([btn("📞 Hubungi Admin", url=f"https://t.me/{ADMIN_USERNAME}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def saldo_teks(uid, admin):
+    if admin and ADMIN_GRATIS:
+        return "tanpa batas (admin)"
+    return str(await store.saldo(uid))
+
+
+async def teks_menu(uid, admin):
+    return f"💰 Saldo: {await saldo_teks(uid, admin)}\n\n👇 Silakan pilih menu:"
+
+
+async def sisa_info(msg, uid, biaya):
+    """Kabari sisa saldo setelah tool berhasil dipakai."""
+    if not biaya:
+        return
+    try:
+        await msg.reply_text(f"💰 Sisa saldo: {await store.saldo(uid)}")
+    except Exception:
+        pass
+
+
+def welcome_text(name):
+    st = html.escape(STORE_NAME)
+    nm = html.escape(name)
+    return (
+        "<blockquote>"
+        f"<b>👋 WELCOME TO {st}</b>\n\n"
+        f"Halo, <b>{nm}</b>! Selamat datang di <b>{st}</b> 🛠️\n\n"
+        "Terima kasih telah menghubungi kami.\n\n"
+        f"✨ {st} menyediakan berbagai tools praktis dengan pelayanan terbaik.\n\n"
+        "Silakan pilih menu atau ketik /menu untuk melihat daftar menu yang tersedia.\n\n"
+        "📌 Tools • Saldo • Support\n\n"
+        f"Terima kasih telah mempercayai {st}! ❤️"
+        "</blockquote>"
+    )
+
+
+_media_cache = {}  # file_id banner supaya pengiriman berikutnya cepat
+
+
+def banner_source():
+    """Urutan: ANIMATION_URL, BANNER_URL, lalu file banner.* di folder bot."""
+    if ANIMATION_URL:
+        return "animation", ANIMATION_URL
+    if BANNER_URL:
+        return "photo", BANNER_URL
+    for fn, kind in (("banner.mp4", "animation"), ("banner.gif", "animation"),
+                     ("banner.jpg", "photo"), ("banner.jpeg", "photo"), ("banner.png", "photo")):
+        p = os.path.join(_here, fn)
+        if os.path.exists(p):
+            return kind, p
+    return None, None
+
+
+async def animasi_memuat(msg):
+    try:
+        load = await msg.reply_text("▱▱▱▱▱  Memuat...")
+        for frame in ("▰▱▱▱▱  Memuat...", "▰▰▰▱▱  Menyiapkan menu...", "▰▰▰▰▰  Siap! ✅"):
+            await asyncio.sleep(0.5)
+            await load.edit_text(frame)
+        await asyncio.sleep(0.4)
+        await load.delete()
+    except Exception as e:
+        log.info("animasi memuat dilewati: %s", e)
+
+
+async def kirim_sambutan(update: Update):
+    msg = update.effective_message
+    text = welcome_text(update.effective_user.first_name or "Kak")
+    kind, src = banner_source()
+
+    async def kirim(pakai_efek):
+        kw = {"parse_mode": "HTML"}
+        if pakai_efek and EFFECT_ID and update.effective_chat.type == "private":
+            kw["message_effect_id"] = EFFECT_ID
+        if not kind:
+            return await msg.reply_text(text, **kw)
+        sender = msg.reply_photo if kind == "photo" else msg.reply_animation
+        cached = _media_cache.get((kind, src))
+        if cached:
+            m = await sender(cached, caption=text, **kw)
+        elif os.path.exists(src):
+            with open(src, "rb") as f:
+                m = await sender(f, caption=text, **kw)
+        else:
+            m = await sender(src, caption=text, **kw)
+        fid = m.photo[-1].file_id if kind == "photo" else m.animation.file_id
+        _media_cache[(kind, src)] = fid
+        return m
+
+    sent = None
+    for efek in (True, False):
+        try:
+            sent = await kirim(efek)
+            break
+        except Exception as e:
+            log.warning("kirim sambutan (efek=%s) gagal: %s", efek, e)
+    if sent is None:  # cadangan terakhir: teks saja
+        await msg.reply_text(text, parse_mode="HTML")
+
+
+async def kirim_menu(msg, uid):
+    adm = await store.is_admin(uid)
+    await msg.reply_text(await teks_menu(uid, adm), reply_markup=menu_utama(adm))
+
+
+# ======================================================================
+# Perintah umum
+# ======================================================================
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await animasi_memuat(update.message)
+    await kirim_sambutan(update)
+    await kirim_menu(update.message, update.effective_user.id)
+
+
+async def menu_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await kirim_menu(update.message, update.effective_user.id)
+
+
+async def saldo_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    adm = await store.is_admin(uid)
+    await update.message.reply_text(
+        f"💰 Saldo kamu: {await saldo_teks(uid, adm)}\n"
+        f"Setiap pemakaian tool memakai {BIAYA_TOOL} saldo.\n"
+        f"Isi saldo: hubungi @{ADMIN_USERNAME}")
+
+
+async def id_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"🆔 ID Telegram kamu: {update.effective_user.id}")
+
+
+def bantuan_text(uid, admin):
+    t = (
+        "📖 Cara Pakai\n\n"
+        "/start - menu utama\n/menu - tampilkan menu\n/saldo - cek saldo\n"
+        "/tools - daftar tools\n/id - lihat ID Telegram kamu\n\n"
+        f"Setiap tool memakai {BIAYA_TOOL} saldo. Kalau tool gagal, saldo dikembalikan otomatis.\n\n"
+        "Contoh:\n/tiktok https://vt.tiktok.com/xxxx\n"
+        "Tool dengan beberapa isian dipisah tanda |"
+    )
+    if admin:
+        t += ("\n\n🛡 Perintah admin:\n/admin - panel admin\n/addsaldo ID JUMLAH\n"
+              "/adduser ID [SALDO]\n/deluser ID\n/listuser")
+        if uid == ADMIN_ID:
+            t += "\n/addadmin ID\n/deladmin ID"
+    return t
+
+
+async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    await update.message.reply_text(bantuan_text(uid, await store.is_admin(uid)))
+
+
+def daftar_kategori(cat):
+    rows = [f"{usage(k)}\n   ↳ {v['desc']}" for k, v in TOOLS.items() if v["cat"] == cat]
+    return f"🧰 {cat}\n\n" + "\n".join(rows)
+
+
+def kb_kategori(with_back=False):
+    kb = [[btn(c, cb=f"cat:{c}", style="primary")] for c in CATS]
+    if with_back:
+        kb.append(back())
+    return InlineKeyboardMarkup(kb)
+
+
+async def tools_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🧰 Pilih kategori tools:", reply_markup=kb_kategori())
+
+
+# ======================================================================
+# ADMIN PANEL
+# ======================================================================
+ADMIN_AKSI = {
+    "saldo": ("➕ Tambah Saldo",
+              "Kirim ID user dan jumlah saldo, satu user per baris.\n\nContoh:\n123456789 50\n987654321 10\n\n"
+              "Jumlah negatif untuk mengurangi (contoh: 123456789 -5)."),
+    "adduser": ("👤 Add User",
+                "Kirim ID user yang mau dibuka aksesnya, boleh sekalian saldo awal. Satu user per baris.\n\n"
+                "Contoh:\n123456789\n987654321 20"),
+    "deluser": ("🗑 Delete User",
+                "Kirim ID user yang mau diblokir, satu user per baris.\n\nContoh:\n123456789"),
+    "addadmin": ("🛡 Add Admin",
+                 "Kirim ID user yang mau dijadikan admin (khusus owner).\n\nContoh:\n123456789"),
+    "deladmin": ("🚫 Hapus Admin",
+                 "Kirim ID admin yang mau dicopot (khusus owner).\n\nContoh:\n123456789"),
+}
+OWNER_ONLY = {"addadmin", "deladmin"}
+
+
+def panel_kb(owner):
+    rows = [
+        [btn("➕ Tambah Saldo", cb="adm:saldo", style="success"),
+         btn("👤 Add User", cb="adm:adduser", style="success")],
+        [btn("🗑 Delete User", cb="adm:deluser", style="danger"),
+         btn("📋 Daftar User", cb="adm:list", style="primary")],
+    ]
+    if owner:
+        rows.append([btn("🛡 Add Admin", cb="adm:addadmin", style="primary"),
+                     btn("🚫 Hapus Admin", cb="adm:deladmin", style="danger")])
+    rows.append(back())
+    return InlineKeyboardMarkup(rows)
+
+
+async def panel_text():
+    nu, na = await store.counts()
+    t = (f"🛡 Admin Panel\n\n👥 User terdaftar: {nu}\n🛡 Admin tambahan: {na}\n"
+         f"💾 Penyimpanan: {store.b.name}")
+    if isinstance(store.b, LocalStore) and os.environ.get("GITHUB_ACTIONS"):
+        t += ("\n\n⚠️ Bot berjalan di GitHub Actions tanpa database. Data saldo dan user "
+              "akan hilang saat bot restart. Pasang Upstash Redis (lihat README).")
+    return t + "\n\nPilih aksi:"
+
+
+async def daftar_user_text():
+    rows = await store.list_users()
+    if not rows:
+        return "Belum ada user."
+    lines = []
+    for uid, nama, uname, sal, adm in rows:
+        who = (nama or "-") + (f" @{uname}" if uname else "")
+        lines.append(f"{'🛡' if adm else '👤'} {uid} | {who} | 💰 {sal}")
+    teks = f"📋 Daftar User ({len(rows)})\n\n"
+    out, total = [], len(teks)
+    for ln in lines:
+        if total + len(ln) > 3800:
+            out.append(f"... dan {len(lines) - len(out)} user lainnya")
+            break
+        out.append(ln)
+        total += len(ln) + 1
+    return teks + "\n".join(out)
+
+
+async def notif(ctx, uid, teks):
+    try:
+        await ctx.bot.send_message(uid, teks)
+    except Exception as e:
+        log.info("notif ke %s gagal: %s", uid, e)
+
+
+async def jalankan_aksi(ctx, aksi, uid, extra, owner):
+    """Jalankan satu aksi admin, kembalikan teks hasil."""
+    if uid <= 0:
+        return f"⚠️ {uid}: ID tidak valid"
+    try:
+        if aksi in OWNER_ONLY and not owner:
+            return "⛔ Aksi ini khusus owner."
+
+        if aksi == "saldo":
+            if not extra or not re.fullmatch(r"-?\d+", extra[0]):
+                return f"⚠️ {uid}: jumlah saldo harus angka (contoh: {uid} 50)"
+            n = int(extra[0])
+            baru = await store.add_saldo(uid, n)
+            cat = "" if await store.allowed(uid) else " (user belum di-add, belum bisa memakai bot)"
+            if n > 0:
+                await notif(ctx, uid, f"💰 Saldo kamu bertambah {n}. Saldo sekarang: {baru}")
+            return f"✅ {uid}: saldo {n:+d} → sekarang {baru}{cat}"
+
+        if aksi == "adduser":
+            n = 0
+            if extra:
+                if not re.fullmatch(r"\d+", extra[0]):
+                    return f"⚠️ {uid}: saldo awal harus angka positif"
+                n = int(extra[0])
+            sudah = await store.is_user(uid)
+            await store.add_user(uid, n)
+            pesan = "✅ Akses kamu sudah dibuka. Ketik /start untuk memulai."
+            if n:
+                pesan += f"\n💰 Saldo awal: {n}"
+            await notif(ctx, uid, pesan)
+            return (f"✅ {uid}: " + ("sudah terdaftar" if sudah else "ditambahkan")
+                    + (f", saldo +{n}" if n else ""))
+
+        if aksi == "deluser":
+            if uid == ADMIN_ID:
+                return f"⛔ {uid}: owner tidak bisa dihapus"
+            if await store.is_admin(uid):
+                return f"⚠️ {uid}: masih admin, copot dulu lewat Hapus Admin (owner)"
+            if not await store.is_user(uid):
+                return f"ℹ️ {uid}: memang belum terdaftar"
+            await store.del_user(uid)
+            return f"🗑 {uid}: diblokir, tidak bisa lagi memakai bot"
+
+        if aksi == "addadmin":
+            await store.add_admin(uid)
+            await notif(ctx, uid, "🛡 Kamu sekarang admin bot. Ketik /admin untuk membuka panel.")
+            return f"✅ {uid}: dijadikan admin"
+
+        if aksi == "deladmin":
+            if uid == ADMIN_ID:
+                return f"⛔ {uid}: owner tidak bisa dicopot"
+            if not await store.is_admin(uid):
+                return f"ℹ️ {uid}: bukan admin"
+            await store.del_admin(uid)
+            return f"✅ {uid}: dicopot dari admin (tetap user biasa)"
+    except Exception as e:
+        log.error("aksi %s gagal: %s", aksi, e)
+        return f"❌ {uid}: gagal diproses ({e})"
+    return "⚠️ Aksi tidak dikenal"
+
+
+async def admin_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Menerima balasan admin setelah menekan tombol di panel."""
+    aksi = ctx.user_data.get("aksi")
+    if not aksi:
+        return
+    uid = update.effective_user.id
+    if not await store.is_admin(uid):
+        ctx.user_data.pop("aksi", None)
+        return
+    ctx.user_data.pop("aksi", None)
+    owner = uid == ADMIN_ID
+    hasil = []
+    baris = [l.strip() for l in (update.message.text or "").splitlines() if l.strip()]
+    for line in baris[:30]:
+        parts = line.split()
+        if not re.fullmatch(r"\d+", parts[0]):
+            hasil.append(f"⚠️ \"{line}\": ID harus angka")
+            continue
+        hasil.append(await jalankan_aksi(ctx, aksi, int(parts[0]), parts[1:], owner))
+    if len(baris) > 30:
+        hasil.append("ℹ️ Hanya 30 baris pertama yang diproses.")
+    kb = InlineKeyboardMarkup([[btn("🛡 Kembali ke Panel", cb="adm:panel", style="primary")]])
+    await update.message.reply_text("\n".join(hasil) or "Tidak ada data.", reply_markup=kb)
+
+
+async def admin_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not await store.is_admin(uid):
+        await update.message.reply_text("⛔ Khusus admin.")
+        return
+    ctx.user_data.pop("aksi", None)
+    await update.message.reply_text(await panel_text(), reply_markup=panel_kb(uid == ADMIN_ID))
+
+
+def cmd_aksi(aksi, contoh):
+    async def h(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        uid = update.effective_user.id
+        if not await store.is_admin(uid):
+            await update.message.reply_text("⛔ Khusus admin.")
+            return
+        if not ctx.args or not re.fullmatch(r"\d+", ctx.args[0]):
+            await update.message.reply_text(f"Contoh: {contoh}")
+            return
+        await update.message.reply_text(
+            await jalankan_aksi(ctx, aksi, int(ctx.args[0]), ctx.args[1:], uid == ADMIN_ID))
+    return h
+
+
+async def listuser_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await store.is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ Khusus admin.")
+        return
+    await update.message.reply_text(await daftar_user_text())
+
+
+# ======================================================================
+# Gerbang akses: hanya user terdaftar yang dilayani
+# ======================================================================
+_denied_last = {}
+
+
+async def gate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if user is None:
+        raise ApplicationHandlerStop
+    uid = user.id
+    try:
+        ok = await store.allowed(uid)
+    except Exception as e:
+        log.error("database gangguan: %s", e)
+        try:
+            if update.callback_query:
+                await update.callback_query.answer("⚠️ Database gangguan, coba lagi.", show_alert=True)
+            elif update.effective_message:
+                await update.effective_message.reply_text("⚠️ Database sedang gangguan, coba lagi sebentar.")
+        except Exception:
+            pass
+        raise ApplicationHandlerStop
+    if ok:
+        try:
+            await store.touch(user)
+        except Exception as e:
+            log.info("simpan info user gagal: %s", e)
+        return
+    # belum terdaftar
+    try:
+        if update.callback_query:
+            await update.callback_query.answer("⛔ Access Denied", show_alert=True)
+        elif update.effective_message:
+            now = time.monotonic()
+            if now - _denied_last.get(uid, 0) > 30:  # jangan spam balasan
+                _denied_last[uid] = now
+                await update.effective_message.reply_text(
+                    "⛔ Access Denied\n\nKamu belum terdaftar di bot ini.\n"
+                    "Kirim ID kamu ke admin supaya aksesnya dibuka:\n\n"
+                    f"🆔 {uid}\n📞 @{ADMIN_USERNAME}")
+    except Exception as e:
+        log.info("balasan akses ditolak gagal: %s", e)
+    raise ApplicationHandlerStop
+
+
+# ======================================================================
+# Tombol (callback)
+# ======================================================================
+async def tombol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    data = q.data
+    adm = await store.is_admin(uid)
+    owner = uid == ADMIN_ID
+
+    if data.startswith("adm:") and not adm:
+        await q.answer("⛔ Khusus admin.", show_alert=True)
+        return
+    await q.answer()
+
+    if data == "menu":
+        ctx.user_data.pop("aksi", None)
+        await q.edit_message_text(await teks_menu(uid, adm), reply_markup=menu_utama(adm))
+
+    elif data == "saldo":
+        await q.edit_message_text(
+            f"💰 Saldo kamu: {await saldo_teks(uid, adm)}\n"
+            f"Setiap pemakaian tool memakai {BIAYA_TOOL} saldo.\n"
+            f"Isi saldo: hubungi @{ADMIN_USERNAME}",
+            reply_markup=InlineKeyboardMarkup([back()]))
+
+    elif data == "bantuan":
+        await q.edit_message_text(bantuan_text(uid, adm), reply_markup=InlineKeyboardMarkup([back()]))
+
+    elif data == "tools":
+        await q.edit_message_text("🧰 Pilih kategori tools:", reply_markup=kb_kategori(True))
+
+    elif data.startswith("cat:"):
+        cat = data.split(":", 1)[1]
+        await q.edit_message_text(daftar_kategori(cat)[:4000],
+                                  reply_markup=InlineKeyboardMarkup([back("tools")]))
+
+    elif data == "adm:panel":
+        ctx.user_data.pop("aksi", None)
+        await q.edit_message_text(await panel_text(), reply_markup=panel_kb(owner))
+
+    elif data == "adm:list":
+        await q.edit_message_text(await daftar_user_text(),
+                                  reply_markup=InlineKeyboardMarkup([back("adm:panel")]))
+
+    elif data.startswith("adm:"):
+        aksi = data[4:]
+        if aksi not in ADMIN_AKSI:
+            return
+        if aksi in OWNER_ONLY and not owner:
+            await q.answer("⛔ Khusus owner.", show_alert=True)
+            return
+        ctx.user_data["aksi"] = aksi
+        judul, petunjuk = ADMIN_AKSI[aksi]
+        await q.edit_message_text(
+            f"{judul}\n\n{petunjuk}\n\nKetik balasan sekarang.",
+            reply_markup=InlineKeyboardMarkup([[btn("❌ Batal", cb="adm:panel")]]))
+
+
+async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
+    log.error("Error: %s", ctx.error)
+
+
+def main():
+    log.info("Penyimpanan data: %s", store.b.name)
+    if isinstance(store.b, LocalStore) and os.environ.get("GITHUB_ACTIONS"):
+        log.warning("Tanpa database: saldo & user hilang tiap bot restart. Pasang Upstash Redis.")
+    app = ApplicationBuilder().token(TOKEN).concurrent_updates(True).build()
+    app.add_handler(TypeHandler(Update, gate), group=-1)
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("menu", menu_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("saldo", saldo_cmd))
+    app.add_handler(CommandHandler("id", id_cmd))
+    app.add_handler(CommandHandler("tools", tools_cmd))
+    app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("addsaldo", cmd_aksi("saldo", "/addsaldo 123456789 50")))
+    app.add_handler(CommandHandler("adduser", cmd_aksi("adduser", "/adduser 123456789 20")))
+    app.add_handler(CommandHandler("deluser", cmd_aksi("deluser", "/deluser 123456789")))
+    app.add_handler(CommandHandler("addadmin", cmd_aksi("addadmin", "/addadmin 123456789")))
+    app.add_handler(CommandHandler("deladmin", cmd_aksi("deladmin", "/deladmin 123456789")))
+    app.add_handler(CommandHandler("listuser", listuser_cmd))
+    for name in TOOLS:
+        app.add_handler(CommandHandler(name, tool_handler))
+    app.add_handler(CallbackQueryHandler(tombol))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, admin_input))
+    app.add_error_handler(on_error)
+    log.info("Bot berjalan...")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
