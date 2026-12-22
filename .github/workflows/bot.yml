@@ -1,3 +1,5 @@
+# OPSIONAL: menjalankan bot lewat GitHub Actions (cocok untuk uji coba / repo publik).
+# Satu job maksimal 6 jam, jadi dijadwalkan ulang tiap 6 jam; bisa ada jeda singkat saat pergantian.
 name: Run Telegram Bot
 
 on:
@@ -25,9 +27,11 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_ID: ${{ secrets.ADMIN_ID }}
           ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
           NEXA_KEY: ${{ secrets.NEXA_KEY }}
-          PEMBAYARAN_TEXT: ${{ secrets.PEMBAYARAN_TEXT }}
-          PRODUK_JSON: ${{ secrets.PRODUK_JSON }}
+          BIAYA_TOOL: ${{ secrets.BIAYA_TOOL }}
+          ADMIN_GRATIS: ${{ secrets.ADMIN_GRATIS }}
           STORE_NAME: ${{ secrets.STORE_NAME }}
           BANNER_URL: ${{ secrets.BANNER_URL }}
           ANIMATION_URL: ${{ secrets.ANIMATION_URL }}
