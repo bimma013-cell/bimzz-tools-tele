@@ -65,6 +65,8 @@ MAX_UPLOAD = 49 * 1024 * 1024  # batas upload bot Telegram (50 MB)
 # ======================================================================
 K_USERS, K_ADMINS, K_SALDO, K_INFO = "bz:users", "bz:admins", "bz:saldo", "bz:info"
 K_SUBS = "bz:subs"  # semua yang pernah menekan /start (penerima promosi)
+K_PINNED = "bz:pinned"  # id pesan promosi yang tersemat di chat tiap penerima
+K_LAGU = "bz:lagu"      # lagu pembuka dari Admin Panel (file_id, judul, artis)
 
 
 class RedisStore:
@@ -111,6 +113,9 @@ class RedisStore:
     async def hgetall(self, k):
         flat = await self.cmd("HGETALL", k) or []
         return dict(zip(flat[::2], flat[1::2]))
+
+    async def hdel(self, k, f):
+        await self.cmd("HDEL", k, f)
 
 
 class LocalStore:
@@ -165,6 +170,10 @@ class LocalStore:
 
     async def hgetall(self, k):
         return dict(self.hashes.get(k, {}))
+
+    async def hdel(self, k, f):
+        self.hashes.get(k, {}).pop(str(f), None)
+        self._save()
 
 
 class Store:
@@ -255,6 +264,26 @@ class Store:
     async def rem_sub(self, uid):
         await self.b.srem(K_SUBS, uid)
         self._subs_seen.discard(uid)
+
+    async def get_lagu(self):
+        return await self.b.hgetall(K_LAGU)
+
+    async def set_lagu(self, fid, title, performer, kind):
+        for f, v in (("file_id", fid), ("title", title), ("performer", performer), ("kind", kind)):
+            await self.b.hset(K_LAGU, f, v)
+
+    async def clear_lagu(self):
+        for f in ("file_id", "title", "performer", "kind"):
+            await self.b.hdel(K_LAGU, f)
+
+    async def get_pinned(self):
+        return await self.b.hgetall(K_PINNED)
+
+    async def set_pinned(self, uid, mid):
+        await self.b.hset(K_PINNED, uid, mid)
+
+    async def clear_pinned(self, uid):
+        await self.b.hdel(K_PINNED, uid)
 
     async def kelompok(self, kecuali=0):
         """(semua yang pernah /start, semua user+admin+owner), tanpa admin pengirim."""
@@ -872,6 +901,112 @@ async def kirim_sambutan(update: Update):
         await reply(msg, text, parse_mode="HTML")
 
 
+# ======================================================================
+# LAGU PEMBUKA: diputar di awal /start supaya bot tidak sunyi
+#   Sumber (urutan): lagu yang diunggah lewat Admin Panel > Lagu (disimpan di database),
+#   lalu env LAGU_URL, lalu file lagu.mp3 di repo.
+# ======================================================================
+LAGU_URL = os.environ.get("LAGU_URL", "").strip()
+LAGU_JUDUL = os.environ.get("LAGU_JUDUL") or "Breakbeat"
+LAGU_ARTIS = os.environ.get("LAGU_ARTIS") or ""
+_lagu_cache = {}
+
+
+def _file_lagu():
+    for fn in ("lagu.mp3", "lagu.m4a", "lagu.ogg", "lagu.wav"):
+        p = os.path.join(_here, fn)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+async def kirim_lagu(msg):
+    """Putar lagu pembuka. Kembalikan True kalau terkirim."""
+    try:
+        d = await store.get_lagu()
+    except Exception as e:
+        log.info("baca lagu dari database gagal: %s", e)
+        d = {}
+    judul = d.get("title") or LAGU_JUDUL
+    artis = d.get("performer") or LAGU_ARTIS
+    cap = _kutip(f"🎧 {judul}" + (f"\n{artis}" if artis else ""))
+    kw = {"title": judul, "performer": artis or None, "caption": cap, "parse_mode": "HTML"}
+    try:
+        if d.get("file_id"):
+            try:
+                await msg.reply_audio(d["file_id"], **kw)
+            except Exception:
+                if d.get("kind") != "document":
+                    raise
+                await msg.reply_document(d["file_id"], caption=cap, parse_mode="HTML")
+            return True
+        if LAGU_URL:
+            await msg.reply_audio(LAGU_URL, **kw)
+            return True
+        p = _file_lagu()
+        if p:
+            if p in _lagu_cache:
+                await msg.reply_audio(_lagu_cache[p], **kw)
+            else:
+                with open(p, "rb") as f:
+                    m = await msg.reply_audio(f, **kw)
+                if getattr(m, "audio", None):
+                    _lagu_cache[p] = m.audio.file_id
+            return True
+    except Exception as e:
+        log.warning("kirim lagu gagal: %s", e)
+    return False
+
+
+def kb_lagu():
+    return InlineKeyboardMarkup([
+        [btn("🎧   TES LAGU", cb="adm:lagu_tes", style="success")],
+        [btn("🗑   HAPUS LAGU", cb="adm:lagu_hapus", style="danger")],
+        [btn("❌   BATAL", cb="adm:panel", style="danger")],
+    ])
+
+
+async def lagu_menu(q, ctx):
+    try:
+        d = await store.get_lagu()
+    except Exception:
+        d = {}
+    if d.get("file_id"):
+        status = f"✅ Lagu aktif: {d.get('title') or 'tanpa judul'}"
+    elif LAGU_URL or _file_lagu():
+        status = "✅ Memakai lagu dari repo / LAGU_URL"
+    else:
+        status = "⚠️ Belum ada lagu."
+    ctx.user_data["aksi"] = "lagu_isi"
+    await edit(q, "🎵 Lagu Pembuka\n\n" + status + "\n\n"
+               "Lagu ini diputar otomatis di awal /start supaya bot tidak sunyi.\n\n"
+               "Untuk memasang atau mengganti: kirim file lagu (MP3) ke sini sebagai Audio/Music. "
+               "Judul dan nama artis diambil dari tag MP3.",
+               reply_markup=kb_lagu())
+
+
+async def lagu_terima(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    m = update.message
+    a = m.audio
+    doc = m.document if (m.document and (m.document.mime_type or "").startswith("audio")) else None
+    if not a and not doc:
+        await reply(m, "⚠️ Itu bukan file audio. Kirim lagu (MP3) sebagai Audio/Music.",
+                    reply_markup=kb_lagu())
+        return
+    ctx.user_data.pop("aksi", None)
+    src = a or doc
+    nama = os.path.splitext(getattr(src, "file_name", None) or "")[0]
+    judul = (getattr(a, "title", None) if a else None) or nama or LAGU_JUDUL
+    artis = (getattr(a, "performer", None) if a else None) or ""
+    await store.set_lagu(src.file_id, judul, artis, "audio" if a else "document")
+    kb = InlineKeyboardMarkup([
+        [btn("🎧   TES LAGU", cb="adm:lagu_tes", style="success")],
+        [btn("🛡   KEMBALI KE PANEL", cb="adm:panel", style="primary")],
+    ])
+    await reply(m, f"✅ Lagu disimpan\n\n🎧 {judul}" + (f"\n👤 {artis}" if artis else "")
+                + "\n\nMulai sekarang lagu ini diputar di awal /start.", reply_markup=kb)
+
+
 async def kirim_menu(msg, uid):
     adm = await store.is_admin(uid)
     await reply(msg, await teks_menu(uid, adm), reply_markup=menu_utama(adm))
@@ -882,6 +1017,7 @@ async def kirim_menu(msg, uid):
 # ======================================================================
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await animasi_memuat(update.message)
+    await kirim_lagu(update.message)
     await kirim_sambutan(update)
     await kirim_menu(update.message, update.effective_user.id)
 
@@ -972,6 +1108,7 @@ def panel_kb(owner):
         [btn("🗑   DELETE USER", cb="adm:deluser", style="danger")],
         [btn("📋   DAFTAR USER", cb="adm:list", style="primary")],
         [btn("📣   PROMOSI", cb="adm:promo", style="success")],
+        [btn("🎵   LAGU PEMBUKA", cb="adm:lagu", style="primary")],
     ]
     if owner:
         rows.append([btn("🛡   ADD ADMIN", cb="adm:addadmin", style="primary")])
@@ -1173,6 +1310,7 @@ async def promo_menu(q, uid):
         [btn("📣   SEMUA", cb="adm:pt:semua", style="success")],
         [btn("✅   USER TERDAFTAR", cb="adm:pt:terdaftar", style="primary")],
         [btn("🕓   BELUM TERDAFTAR", cb="adm:pt:belum", style="primary")],
+        [btn("📌   LEPAS SEMATAN PROMOSI", cb="adm:promo_unpin", style="danger")],
         back("adm:panel"),
     ])
     await edit(q, teks, reply_markup=kb)
@@ -1199,43 +1337,65 @@ async def promo_terima(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data["promo_msg"] = (m.chat_id, m.message_id)
     kb = InlineKeyboardMarkup([
         [btn("✅   KIRIM SEKARANG", cb="adm:promo_kirim", style="success")],
+        [btn("📌   KIRIM + SEMATKAN", cb="adm:promo_pin", style="primary")],
         [btn("❌   BATAL", cb="adm:panel", style="danger")],
     ])
     await reply(m, f"📣 Promosi siap dikirim\n\nTarget: {PROMO_TARGET[target]}\n"
-                   f"Penerima: {len(ids)} orang\n\nPreview ada di atas. Kirim sekarang?",
+                   f"Penerima: {len(ids)} orang\n\nPreview ada di atas. Kirim sekarang?\n"
+                   "📌 \"Sematkan\" juga menyematkannya di chat tiap penerima.",
                 reply_markup=kb)
 
 
 async def _kirim_satu(bot, uid, src, markup):
+    """Kembalikan (status, message_id). status: ok | blok | gagal."""
     for _ in range(3):
         try:
-            await bot.copy_message(chat_id=uid, from_chat_id=src[0], message_id=src[1],
-                                   reply_markup=markup)
-            return "ok"
+            m = await bot.copy_message(chat_id=uid, from_chat_id=src[0], message_id=src[1],
+                                       reply_markup=markup)
+            return "ok", getattr(m, "message_id", None)
         except RetryAfter as e:
             ra = e.retry_after
             ra = ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)
             await asyncio.sleep(ra + 1)
         except Forbidden:
-            return "blok"
+            return "blok", None
         except BadRequest as e:
-            return "blok" if "chat not found" in str(e).lower() else "gagal"
+            return ("blok" if "chat not found" in str(e).lower() else "gagal"), None
         except Exception as e:
             log.info("promosi ke %s gagal: %s", uid, e)
-            return "gagal"
-    return "gagal"
+            return "gagal", None
+    return "gagal", None
 
 
-async def kirim_promosi(bot, status, src, ids, label):
+async def _sematkan(bot, uid, mid, lama):
+    """Sematkan pesan promosi di chat penerima; sematan promosi sebelumnya dilepas."""
+    try:
+        if lama.get(str(uid)):
+            try:
+                await bot.unpin_chat_message(uid, message_id=int(lama[str(uid)]))
+            except Exception:
+                pass
+        await bot.pin_chat_message(uid, mid, disable_notification=True)
+        await store.set_pinned(uid, mid)
+        return True
+    except Exception as e:
+        log.info("sematkan ke %s gagal: %s", uid, e)
+        return False
+
+
+async def kirim_promosi(bot, status, src, ids, label, sematkan=False):
     global _promo_jalan
-    ok = blok = gagal = 0
+    ok = blok = gagal = tersemat = 0
     total = len(ids)
     markup = promo_markup()
     try:
+        lama = await store.get_pinned() if sematkan else {}
         for i, uid in enumerate(ids, 1):
-            hasil = await _kirim_satu(bot, uid, src, markup)
+            hasil, mid = await _kirim_satu(bot, uid, src, markup)
             if hasil == "ok":
                 ok += 1
+                if sematkan and mid and await _sematkan(bot, uid, mid, lama):
+                    tersemat += 1
             elif hasil == "blok":
                 blok += 1
                 try:
@@ -1256,13 +1416,49 @@ async def kirim_promosi(bot, status, src, ids, label):
         _promo_jalan = False
     teks = (f"✅ Promosi selesai\n\nTarget: {label}\n📤 Terkirim: {ok}\n"
             f"🚫 Tidak bisa dikirim (memblokir bot / belum start): {blok}\n❌ Gagal lainnya: {gagal}")
+    if sematkan:
+        teks += f"\n📌 Tersemat: {tersemat}"
     try:
         await edit(status, teks, reply_markup=InlineKeyboardMarkup([back("adm:panel")]))
     except Exception as e:
         log.info("laporan promosi gagal ditampilkan: %s", e)
 
 
-async def promo_mulai(q, ctx):
+async def lepas_sematan(bot, status):
+    """Lepas semua sematan promosi yang pernah dipasang bot."""
+    global _promo_jalan
+    ok = gagal = 0
+    try:
+        for uid, mid in list((await store.get_pinned()).items()):
+            try:
+                await bot.unpin_chat_message(int(uid), message_id=int(mid))
+                ok += 1
+            except Exception as e:
+                gagal += 1
+                log.info("lepas sematan %s gagal: %s", uid, e)
+            try:
+                await store.clear_pinned(uid)
+            except Exception:
+                pass
+            await asyncio.sleep(0.05)
+    except Exception as e:
+        log.error("lepas sematan terhenti: %s", e)
+    finally:
+        _promo_jalan = False
+    try:
+        await edit(status, f"✅ Sematan promosi dilepas\n\n📌 Dilepas: {ok}\n❌ Gagal: {gagal}",
+                   reply_markup=InlineKeyboardMarkup([back("adm:panel")]))
+    except Exception as e:
+        log.info("laporan lepas sematan gagal ditampilkan: %s", e)
+
+
+def _jalankan(coro):
+    t = asyncio.create_task(coro)
+    _tasks.add(t)
+    t.add_done_callback(_tasks.discard)
+
+
+async def promo_mulai(q, ctx, sematkan=False):
     global _promo_jalan
     uid = q.from_user.id
     kb = InlineKeyboardMarkup([back("adm:panel")])
@@ -1277,9 +1473,18 @@ async def promo_mulai(q, ctx):
     ids = await penerima(target, uid)
     _promo_jalan = True
     await edit(q, f"🚀 Mengirim promosi ke {len(ids)} orang...")
-    t = asyncio.create_task(kirim_promosi(ctx.bot, q.message, src, ids, PROMO_TARGET.get(target, target)))
-    _tasks.add(t)
-    t.add_done_callback(_tasks.discard)
+    _jalankan(kirim_promosi(ctx.bot, q.message, src, ids, PROMO_TARGET.get(target, target), sematkan))
+
+
+async def promo_lepas(q, ctx):
+    global _promo_jalan
+    kb = InlineKeyboardMarkup([back("adm:panel")])
+    if _promo_jalan:
+        await edit(q, "⏳ Masih ada proses promosi yang berjalan, tunggu sampai selesai.", reply_markup=kb)
+        return
+    _promo_jalan = True
+    await edit(q, "⏳ Melepas sematan promosi...")
+    _jalankan(lepas_sematan(ctx.bot, q.message))
 
 
 async def pesan_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1290,6 +1495,11 @@ async def pesan_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if aksi == "promo_isi":
         if await store.is_admin(update.effective_user.id):
             await promo_terima(update, ctx)
+        else:
+            ctx.user_data.pop("aksi", None)
+    elif aksi == "lagu_isi":
+        if await store.is_admin(update.effective_user.id):
+            await lagu_terima(update, ctx)
         else:
             ctx.user_data.pop("aksi", None)
     elif aksi:
@@ -1414,6 +1624,25 @@ async def tombol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif data == "adm:promo_kirim":
         await promo_mulai(q, ctx)
 
+    elif data == "adm:promo_pin":
+        await promo_mulai(q, ctx, sematkan=True)
+
+    elif data == "adm:promo_unpin":
+        await promo_lepas(q, ctx)
+
+    elif data == "adm:lagu":
+        await lagu_menu(q, ctx)
+
+    elif data == "adm:lagu_tes":
+        if not await kirim_lagu(q.message):
+            await reply(q.message, "⚠️ Belum ada lagu, atau lagu gagal diputar.")
+
+    elif data == "adm:lagu_hapus":
+        ctx.user_data.pop("aksi", None)
+        await store.clear_lagu()
+        await edit(q, "🗑 Lagu dari Admin Panel dihapus.",
+                   reply_markup=InlineKeyboardMarkup([back("adm:panel")]))
+
     elif data == "adm:list":
         await edit(q, await daftar_user_text(),
                                   reply_markup=InlineKeyboardMarkup([back("adm:panel")]))
@@ -1423,7 +1652,7 @@ async def tombol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if aksi not in ADMIN_AKSI:
             return
         if aksi in OWNER_ONLY and not owner:
-            await q.answer("⛔ Khusus owner.", show_alert=True)
+            await reply(q.message, "⛔ Khusus owner.")
             return
         ctx.user_data["aksi"] = aksi
         judul, petunjuk = ADMIN_AKSI[aksi]
