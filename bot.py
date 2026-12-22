@@ -29,7 +29,7 @@ from telegram.error import BadRequest, Forbidden, RetryAfter
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram.ext import (
     ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler,
-    CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters,
+    ChatMemberHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -66,6 +66,7 @@ MAX_UPLOAD = 49 * 1024 * 1024  # batas upload bot Telegram (50 MB)
 K_USERS, K_ADMINS, K_SALDO, K_INFO = "bz:users", "bz:admins", "bz:saldo", "bz:info"
 K_SUBS = "bz:subs"  # semua yang pernah menekan /start (penerima promosi)
 K_PINNED = "bz:pinned"  # id pesan promosi yang tersemat di chat tiap penerima
+K_GROUPS = "bz:groups"  # id grup/channel tempat bot jadi anggota (penerima promosi grup)
 K_LAGU = "bz:lagu"      # lagu pembuka dari Admin Panel (file_id, judul, artis)
 
 
@@ -264,6 +265,15 @@ class Store:
     async def rem_sub(self, uid):
         await self.b.srem(K_SUBS, uid)
         self._subs_seen.discard(uid)
+
+    async def add_group(self, gid):
+        await self.b.sadd(K_GROUPS, gid)
+
+    async def rem_group(self, gid):
+        await self.b.srem(K_GROUPS, gid)
+
+    async def list_groups(self):
+        return sorted((int(i) for i in await self.b.smembers(K_GROUPS)), reverse=True)
 
     async def get_lagu(self):
         return await self.b.hgetall(K_LAGU)
@@ -1120,8 +1130,9 @@ def panel_kb(owner):
 async def panel_text():
     nu, na = await store.counts()
     ns = len(await store.b.smembers(K_SUBS))
+    ng = len(await store.list_groups())
     t = (f"🛡 Admin Panel\n\n👥 User terdaftar: {nu}\n🛡 Admin tambahan: {na}\n"
-         f"📣 Penerima promosi (sudah /start): {ns}\n"
+         f"📣 Penerima promosi (sudah /start): {ns}\n👥 Grup terhubung: {ng}\n"
          f"💾 Penyimpanan: {store.b.name}")
     if isinstance(store.b, LocalStore) and os.environ.get("GITHUB_ACTIONS"):
         t += ("\n\n⚠️ Bot berjalan di GitHub Actions tanpa database. Data saldo dan user "
@@ -1278,12 +1289,15 @@ PROMO_TARGET = {
     "semua": "📣 Semua (terdaftar dan belum terdaftar)",
     "terdaftar": "✅ Hanya user terdaftar",
     "belum": "🕓 Hanya yang belum terdaftar",
+    "grup": "👥 Grup tempat bot jadi anggota",
 }
 _promo_jalan = False
 _tasks = set()
 
 
 async def penerima(target, kecuali):
+    if target == "grup":
+        return await store.list_groups()
     subs, reg = await store.kelompok(kecuali)
     if target == "terdaftar":
         ids = reg
@@ -1300,16 +1314,19 @@ def promo_markup():
 
 async def promo_menu(q, uid):
     subs, reg = await store.kelompok(uid)
+    grup = await store.list_groups()
     teks = (
         "📣 Promosi\n\n"
-        "Kirim satu pesan promosi (teks, foto, video, GIF, dokumen, atau forward) ke pengguna bot. "
-        "Hanya yang pernah menekan /start yang bisa menerima.\n\n"
-        f"📣 Semua: {len(subs | reg)}\n✅ Terdaftar: {len(reg)}\n🕓 Belum terdaftar: {len(subs - reg)}\n\n"
+        "Kirim satu pesan promosi (teks, foto, video, GIF, dokumen, atau forward) ke pengguna bot atau "
+        "ke grup/channel tempat bot jadi anggota. Untuk user, hanya yang pernah menekan /start yang bisa menerima.\n\n"
+        f"📣 Semua user: {len(subs | reg)}\n✅ Terdaftar: {len(reg)}\n🕓 Belum terdaftar: {len(subs - reg)}\n"
+        f"👥 Grup: {len(grup)}\n\n"
         "Pilih target:")
     kb = InlineKeyboardMarkup([
-        [btn("📣   SEMUA", cb="adm:pt:semua", style="success")],
+        [btn("📣   SEMUA USER", cb="adm:pt:semua", style="success")],
         [btn("✅   USER TERDAFTAR", cb="adm:pt:terdaftar", style="primary")],
         [btn("🕓   BELUM TERDAFTAR", cb="adm:pt:belum", style="primary")],
+        [btn("👥   GRUP", cb="adm:pt:grup", style="primary")],
         [btn("📌   LEPAS SEMATAN PROMOSI", cb="adm:promo_unpin", style="danger")],
         back("adm:panel"),
     ])
@@ -1399,7 +1416,10 @@ async def kirim_promosi(bot, status, src, ids, label, sematkan=False):
             elif hasil == "blok":
                 blok += 1
                 try:
-                    await store.rem_sub(uid)
+                    if uid < 0:  # id grup/channel selalu negatif
+                        await store.rem_group(uid)
+                    else:
+                        await store.rem_sub(uid)
                 except Exception:
                     pass
             else:
@@ -1661,6 +1681,25 @@ async def tombol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             reply_markup=InlineKeyboardMarkup([[btn("❌   BATAL", cb="adm:panel", style="danger")]]))
 
 
+async def my_chat_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Catat grup/channel saat bot ditambahkan, dan lepas catatannya saat bot dikeluarkan/diblokir."""
+    cmu = update.my_chat_member
+    chat = cmu.chat
+    if chat.type not in ("group", "supergroup", "channel"):
+        return
+    status = cmu.new_chat_member.status
+    if status in ("member", "administrator"):
+        try:
+            await store.add_group(chat.id)
+        except Exception as e:
+            log.info("catat grup %s gagal: %s", chat.id, e)
+    elif status in ("left", "kicked", "banned"):
+        try:
+            await store.rem_group(chat.id)
+        except Exception as e:
+            log.info("hapus catatan grup %s gagal: %s", chat.id, e)
+
+
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("Error: %s", ctx.error)
 
@@ -1687,6 +1726,7 @@ def main():
     for name in TOOLS:
         app.add_handler(CommandHandler(name, tool_handler))
     app.add_handler(CallbackQueryHandler(tombol))
+    app.add_handler(ChatMemberHandler(my_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & ~filters.COMMAND, pesan_admin))
     app.add_error_handler(on_error)
     log.info("Bot berjalan...")
