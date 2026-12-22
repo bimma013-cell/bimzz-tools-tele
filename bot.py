@@ -25,7 +25,8 @@ from datetime import datetime
 from urllib.parse import urlparse
 
 import aiohttp
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest, Forbidden, RetryAfter
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram.ext import (
     ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler,
     CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters,
@@ -63,6 +64,7 @@ MAX_UPLOAD = 49 * 1024 * 1024  # batas upload bot Telegram (50 MB)
 #   - File lokal data.json: hanya untuk uji coba / hosting dengan disk permanen
 # ======================================================================
 K_USERS, K_ADMINS, K_SALDO, K_INFO = "bz:users", "bz:admins", "bz:saldo", "bz:info"
+K_SUBS = "bz:subs"  # semua yang pernah menekan /start (penerima promosi)
 
 
 class RedisStore:
@@ -170,6 +172,7 @@ class Store:
         self.b = backend
         self._cache = {}
         self._seen = {}
+        self._subs_seen = set()
 
     async def _memo(self, kind, uid, fn):
         now = time.monotonic()
@@ -243,6 +246,24 @@ class Store:
             await self.b.hset(K_INFO, user.id, json.dumps({"n": val[0], "u": val[1]}, ensure_ascii=False))
             self._seen[user.id] = val
 
+    async def add_sub(self, uid):
+        if uid in self._subs_seen:
+            return
+        await self.b.sadd(K_SUBS, uid)
+        self._subs_seen.add(uid)
+
+    async def rem_sub(self, uid):
+        await self.b.srem(K_SUBS, uid)
+        self._subs_seen.discard(uid)
+
+    async def kelompok(self, kecuali=0):
+        """(semua yang pernah /start, semua user+admin+owner), tanpa admin pengirim."""
+        subs = await self.b.smembers(K_SUBS)
+        reg = (await self.b.smembers(K_USERS)) | (await self.b.smembers(K_ADMINS)) | {str(ADMIN_ID)}
+        subs.discard(str(kecuali))
+        reg.discard(str(kecuali))
+        return subs, reg
+
     async def counts(self):
         return len(await self.b.smembers(K_USERS)), len(await self.b.smembers(K_ADMINS))
 
@@ -271,6 +292,38 @@ def make_store():
 
 
 store = make_store()
+
+
+# ======================================================================
+# Semua balasan bot tampil dalam kotak kutipan (blockquote) berwarna
+# ======================================================================
+def _kutip(text):
+    text = str(text)
+    if not text.strip():
+        return text
+    isi = html.escape(text)
+    # judul berawalan emoji (baris pertama pendek + baris kosong) dicetak tebal
+    if ord(text[0]) > 0x2000 and "\n\n" in text:
+        head, rest = text.split("\n\n", 1)
+        if "\n" not in head and len(head) <= 60:
+            isi = f"<b>{html.escape(head)}</b>\n\n{html.escape(rest)}"
+    tag = "blockquote expandable" if len(text) > 1500 else "blockquote"
+    return f"<{tag}>{isi}</{tag}>"
+
+
+async def reply(target, text, **kw):
+    """Balas pesan dalam kotak kutipan (kecuali parse_mode ditentukan sendiri)."""
+    if "parse_mode" not in kw:
+        text, kw["parse_mode"] = _kutip(text), "HTML"
+    return await target.reply_text(text, **kw)
+
+
+async def edit(target, text, **kw):
+    """Ubah pesan (CallbackQuery atau Message) dalam kotak kutipan."""
+    if "parse_mode" not in kw:
+        text, kw["parse_mode"] = _kutip(text), "HTML"
+    fn = getattr(target, "edit_message_text", None) or target.edit_text
+    return await fn(text, **kw)
 
 
 # ======================================================================
@@ -361,7 +414,7 @@ _last_use = {}
 
 def cooldown_ok(uid):
     now = time.monotonic()
-    if now - _last_use.get(uid, 0) < COOLDOWN:
+    if now - _last_use.get(uid, float("-inf")) < COOLDOWN:
         return False
     _last_use[uid] = now
     return True
@@ -510,7 +563,7 @@ async def send_media(update, kind, url, caption=None):
         return
     except Exception as e:
         log.info("upload gagal (%s), kirim link", e)
-    await msg.reply_text(f"{caption + chr(10) if caption else ''}🔗 {url}")
+    await reply(msg, f"{caption + chr(10) if caption else ''}🔗 {url}")
 
 
 def flat_lines(obj, prefix="", depth=0, out=None):
@@ -546,11 +599,11 @@ async def tool_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     raw = " ".join(ctx.args)
     params, err = parse_args(cmd, raw)
     if err:
-        await msg.reply_text(err)
+        await reply(msg, err)
         return
     uid = update.effective_user.id
     if not cooldown_ok(uid):
-        await msg.reply_text(f"⏳ Tunggu {COOLDOWN} detik sebelum memakai tool lagi.")
+        await reply(msg, f"⏳ Tunggu {COOLDOWN} detik sebelum memakai tool lagi.")
         return
 
     # --- saldo: admin bebas biaya (ADMIN_GRATIS), user biasa dipotong BIAYA_TOOL ---
@@ -558,16 +611,16 @@ async def tool_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         biaya = 0 if (ADMIN_GRATIS and await store.is_admin(uid)) else BIAYA_TOOL
         if biaya and not await store.charge(uid, biaya):
             sisa = await store.saldo(uid)
-            await msg.reply_text(
+            await reply(msg, 
                 f"❌ Saldo tidak cukup (sisa: {sisa}, butuh: {biaya}).\n"
                 f"Hubungi @{ADMIN_USERNAME} untuk isi saldo.")
             return
     except Exception as e:
         log.error("saldo error: %s", e)
-        await msg.reply_text("⚠️ Database sedang gangguan, coba lagi sebentar.")
+        await reply(msg, "⚠️ Database sedang gangguan, coba lagi sebentar.")
         return
 
-    wait = await msg.reply_text("⏳ Memproses...")
+    wait = await reply(msg, "⏳ Memproses...")
     try:
         status, ctype, body = await http_get(API + t["path"], params, t.get("timeout", TIMEOUT))
 
@@ -611,7 +664,7 @@ async def tool_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception as e2:
             log.error("refund gagal: %s", e2)
         try:
-            await wait.edit_text(f"❌ Gagal: {e}" + ("\n💰 Saldo dikembalikan." if biaya else ""))
+            await edit(wait, f"❌ Gagal: {e}" + ("\n💰 Saldo dikembalikan." if biaya else ""))
         except Exception:
             pass
 
@@ -626,7 +679,7 @@ async def render_json(update, t, j):
             d = d.get("message") or d.get("text") or d.get("answer") or d.get("result")
         ans = d or j.get("message") or j.get("result") or json.dumps(j, ensure_ascii=False)
         for c in chunks(str(ans)):
-            await msg.reply_text(c)
+            await reply(msg, c)
         return
 
     if kind == "news":
@@ -640,8 +693,8 @@ async def render_json(update, t, j):
                 link = x.get("url") or x.get("link") or ""
                 if title and link:
                     lines.append(f"• {title}\n{link}")
-        await msg.reply_text("\n\n".join(lines) if lines else "Tidak ada berita.",
-                             disable_web_page_preview=True)
+        await reply(msg, "\n\n".join(lines) if lines else "Tidak ada berita.",
+                             link_preview_options=LinkPreviewOptions(is_disabled=True))
         return
 
     if kind == "gempa":
@@ -649,7 +702,7 @@ async def render_json(update, t, j):
         if isinstance(e, list):
             e = e[0] if e else {}
         lines = flat_lines(e)[:25]
-        await msg.reply_text("🌋 Info Gempa\n" + "\n".join(lines) if lines else "Data tidak tersedia.")
+        await reply(msg, "🌋 Info Gempa\n" + "\n".join(lines) if lines else "Data tidak tersedia.")
         return
 
     urls = collect_urls(j)
@@ -661,20 +714,20 @@ async def render_json(update, t, j):
         text = "\n".join(lines) or "Data tidak ditemukan."
         if pic:
             try:
-                await msg.reply_photo(pic, caption=text[:1000])
+                await msg.reply_photo(pic, caption=_kutip(text[:900]), parse_mode="HTML")
                 if len(text) > 1000:
-                    await msg.reply_text(text[1000:5000])
+                    await reply(msg, text[1000:5000])
                 return
             except Exception:
                 pass
         for c in chunks(text):
-            await msg.reply_text(c)
+            await reply(msg, c)
         return
 
     # default: kirim media dari link yang ditemukan di JSON
     if not urls:
         txt = json.dumps(j, ensure_ascii=False, indent=1)
-        await msg.reply_text(txt[:3500])
+        await reply(msg, txt[:3500])
         return
     media = [x for x in urls if x[1] in ("video", "audio", "image")]
     others = [x for x in urls if x[1] == "file"]
@@ -685,8 +738,8 @@ async def render_json(update, t, j):
     rest = media[3:] + others
     if rest:
         extra = "\n".join(f"🔗 {u}" for u, _, _ in rest[:8])
-        await msg.reply_text(("Link lain:\n" if sent else "Hasil:\n") + extra,
-                             disable_web_page_preview=True)
+        await reply(msg, ("Link lain:\n" if sent else "Hasil:\n") + extra,
+                             link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
 # ======================================================================
@@ -703,18 +756,19 @@ def btn(text, cb=None, url=None, style=None):
 
 
 def back(to="menu"):
-    return [btn("⬅️ Kembali", cb=to)]
+    return [btn("⬅️   KEMBALI", cb=to)]
 
 
 def menu_utama(is_admin=False):
+    # satu tombol per baris = tombol selebar layar (paling besar yang diizinkan Telegram)
     rows = [
-        [btn("🧰 Tools", cb="tools", style="primary"),
-         btn("💰 Saldo Saya", cb="saldo", style="success")],
-        [btn("📖 Cara Pakai", cb="bantuan", style="primary")],
+        [btn("🧰   TOOLS", cb="tools", style="primary")],
+        [btn("💰   SALDO SAYA", cb="saldo", style="success")],
+        [btn("📖   CARA PAKAI", cb="bantuan", style="primary")],
     ]
     if is_admin:
-        rows.append([btn("🛡 Admin Panel", cb="adm:panel", style="primary")])
-    rows.append([btn("📞 Hubungi Admin", url=f"https://t.me/{ADMIN_USERNAME}")])
+        rows.append([btn("🛡   ADMIN PANEL", cb="adm:panel", style="primary")])
+    rows.append([btn("📞   HUBUNGI ADMIN", url=f"https://t.me/{ADMIN_USERNAME}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -733,7 +787,7 @@ async def sisa_info(msg, uid, biaya):
     if not biaya:
         return
     try:
-        await msg.reply_text(f"💰 Sisa saldo: {await store.saldo(uid)}")
+        await reply(msg, f"💰 Sisa saldo: {await store.saldo(uid)}")
     except Exception:
         pass
 
@@ -773,10 +827,10 @@ def banner_source():
 
 async def animasi_memuat(msg):
     try:
-        load = await msg.reply_text("▱▱▱▱▱  Memuat...")
+        load = await reply(msg, "▱▱▱▱▱  Memuat...")
         for frame in ("▰▱▱▱▱  Memuat...", "▰▰▰▱▱  Menyiapkan menu...", "▰▰▰▰▰  Siap! ✅"):
             await asyncio.sleep(0.5)
-            await load.edit_text(frame)
+            await edit(load, frame)
         await asyncio.sleep(0.4)
         await load.delete()
     except Exception as e:
@@ -793,7 +847,7 @@ async def kirim_sambutan(update: Update):
         if pakai_efek and EFFECT_ID and update.effective_chat.type == "private":
             kw["message_effect_id"] = EFFECT_ID
         if not kind:
-            return await msg.reply_text(text, **kw)
+            return await reply(msg, text, **kw)
         sender = msg.reply_photo if kind == "photo" else msg.reply_animation
         cached = _media_cache.get((kind, src))
         if cached:
@@ -815,12 +869,12 @@ async def kirim_sambutan(update: Update):
         except Exception as e:
             log.warning("kirim sambutan (efek=%s) gagal: %s", efek, e)
     if sent is None:  # cadangan terakhir: teks saja
-        await msg.reply_text(text, parse_mode="HTML")
+        await reply(msg, text, parse_mode="HTML")
 
 
 async def kirim_menu(msg, uid):
     adm = await store.is_admin(uid)
-    await msg.reply_text(await teks_menu(uid, adm), reply_markup=menu_utama(adm))
+    await reply(msg, await teks_menu(uid, adm), reply_markup=menu_utama(adm))
 
 
 # ======================================================================
@@ -839,14 +893,14 @@ async def menu_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def saldo_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     adm = await store.is_admin(uid)
-    await update.message.reply_text(
+    await reply(update.message, 
         f"💰 Saldo kamu: {await saldo_teks(uid, adm)}\n"
         f"Setiap pemakaian tool memakai {BIAYA_TOOL} saldo.\n"
         f"Isi saldo: hubungi @{ADMIN_USERNAME}")
 
 
 async def id_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(f"🆔 ID Telegram kamu: {update.effective_user.id}")
+    await reply(update.message, f"🆔 ID Telegram kamu: {update.effective_user.id}")
 
 
 def bantuan_text(uid, admin):
@@ -868,7 +922,7 @@ def bantuan_text(uid, admin):
 
 async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    await update.message.reply_text(bantuan_text(uid, await store.is_admin(uid)))
+    await reply(update.message, bantuan_text(uid, await store.is_admin(uid)))
 
 
 def daftar_kategori(cat):
@@ -876,15 +930,19 @@ def daftar_kategori(cat):
     return f"🧰 {cat}\n\n" + "\n".join(rows)
 
 
+ICON = {"Generator": "🎨", "Downloader": "📥", "Stalker": "🔎", "Tools": "🧰",
+        "AI": "🤖", "Islami": "🕌", "Info": "📰", "Hiburan": "🎉"}
+
+
 def kb_kategori(with_back=False):
-    kb = [[btn(c, cb=f"cat:{c}", style="primary")] for c in CATS]
+    kb = [[btn(f"{ICON.get(c, '🧰')}   {c.upper()}", cb=f"cat:{c}", style="primary")] for c in CATS]
     if with_back:
         kb.append(back())
     return InlineKeyboardMarkup(kb)
 
 
 async def tools_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🧰 Pilih kategori tools:", reply_markup=kb_kategori())
+    await reply(update.message, "🧰 Pilih kategori tools:", reply_markup=kb_kategori())
 
 
 # ======================================================================
@@ -909,21 +967,24 @@ OWNER_ONLY = {"addadmin", "deladmin"}
 
 def panel_kb(owner):
     rows = [
-        [btn("➕ Tambah Saldo", cb="adm:saldo", style="success"),
-         btn("👤 Add User", cb="adm:adduser", style="success")],
-        [btn("🗑 Delete User", cb="adm:deluser", style="danger"),
-         btn("📋 Daftar User", cb="adm:list", style="primary")],
+        [btn("➕   TAMBAH SALDO", cb="adm:saldo", style="success")],
+        [btn("👤   ADD USER", cb="adm:adduser", style="success")],
+        [btn("🗑   DELETE USER", cb="adm:deluser", style="danger")],
+        [btn("📋   DAFTAR USER", cb="adm:list", style="primary")],
+        [btn("📣   PROMOSI", cb="adm:promo", style="success")],
     ]
     if owner:
-        rows.append([btn("🛡 Add Admin", cb="adm:addadmin", style="primary"),
-                     btn("🚫 Hapus Admin", cb="adm:deladmin", style="danger")])
+        rows.append([btn("🛡   ADD ADMIN", cb="adm:addadmin", style="primary")])
+        rows.append([btn("🚫   HAPUS ADMIN", cb="adm:deladmin", style="danger")])
     rows.append(back())
     return InlineKeyboardMarkup(rows)
 
 
 async def panel_text():
     nu, na = await store.counts()
+    ns = len(await store.b.smembers(K_SUBS))
     t = (f"🛡 Admin Panel\n\n👥 User terdaftar: {nu}\n🛡 Admin tambahan: {na}\n"
+         f"📣 Penerima promosi (sudah /start): {ns}\n"
          f"💾 Penyimpanan: {store.b.name}")
     if isinstance(store.b, LocalStore) and os.environ.get("GITHUB_ACTIONS"):
         t += ("\n\n⚠️ Bot berjalan di GitHub Actions tanpa database. Data saldo dan user "
@@ -952,7 +1013,7 @@ async def daftar_user_text():
 
 async def notif(ctx, uid, teks):
     try:
-        await ctx.bot.send_message(uid, teks)
+        await ctx.bot.send_message(uid, _kutip(teks), parse_mode="HTML")
     except Exception as e:
         log.info("notif ke %s gagal: %s", uid, e)
 
@@ -1039,44 +1100,212 @@ async def admin_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         hasil.append(await jalankan_aksi(ctx, aksi, int(parts[0]), parts[1:], owner))
     if len(baris) > 30:
         hasil.append("ℹ️ Hanya 30 baris pertama yang diproses.")
-    kb = InlineKeyboardMarkup([[btn("🛡 Kembali ke Panel", cb="adm:panel", style="primary")]])
-    await update.message.reply_text("\n".join(hasil) or "Tidak ada data.", reply_markup=kb)
+    kb = InlineKeyboardMarkup([[btn("🛡   KEMBALI KE PANEL", cb="adm:panel", style="primary")]])
+    await reply(update.message, "\n".join(hasil) or "Tidak ada data.", reply_markup=kb)
 
 
 async def admin_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if not await store.is_admin(uid):
-        await update.message.reply_text("⛔ Khusus admin.")
+        await reply(update.message, "⛔ Khusus admin.")
         return
     ctx.user_data.pop("aksi", None)
-    await update.message.reply_text(await panel_text(), reply_markup=panel_kb(uid == ADMIN_ID))
+    await reply(update.message, await panel_text(), reply_markup=panel_kb(uid == ADMIN_ID))
 
 
 def cmd_aksi(aksi, contoh):
     async def h(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         uid = update.effective_user.id
         if not await store.is_admin(uid):
-            await update.message.reply_text("⛔ Khusus admin.")
+            await reply(update.message, "⛔ Khusus admin.")
             return
         if not ctx.args or not re.fullmatch(r"\d+", ctx.args[0]):
-            await update.message.reply_text(f"Contoh: {contoh}")
+            await reply(update.message, f"Contoh: {contoh}")
             return
-        await update.message.reply_text(
+        await reply(update.message, 
             await jalankan_aksi(ctx, aksi, int(ctx.args[0]), ctx.args[1:], uid == ADMIN_ID))
     return h
 
 
 async def listuser_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await store.is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Khusus admin.")
+        await reply(update.message, "⛔ Khusus admin.")
         return
-    await update.message.reply_text(await daftar_user_text())
+    await reply(update.message, await daftar_user_text())
+
+
+# ======================================================================
+# PROMOSI (broadcast ke pengguna yang sudah /start)
+# ======================================================================
+PROMO_TARGET = {
+    "semua": "📣 Semua (terdaftar dan belum terdaftar)",
+    "terdaftar": "✅ Hanya user terdaftar",
+    "belum": "🕓 Hanya yang belum terdaftar",
+}
+_promo_jalan = False
+_tasks = set()
+
+
+async def penerima(target, kecuali):
+    subs, reg = await store.kelompok(kecuali)
+    if target == "terdaftar":
+        ids = reg
+    elif target == "belum":
+        ids = subs - reg
+    else:
+        ids = subs | reg
+    return sorted(int(i) for i in ids)
+
+
+def promo_markup():
+    return InlineKeyboardMarkup([[btn("📞   HUBUNGI ADMIN", url=f"https://t.me/{ADMIN_USERNAME}")]])
+
+
+async def promo_menu(q, uid):
+    subs, reg = await store.kelompok(uid)
+    teks = (
+        "📣 Promosi\n\n"
+        "Kirim satu pesan promosi (teks, foto, video, GIF, dokumen, atau forward) ke pengguna bot. "
+        "Hanya yang pernah menekan /start yang bisa menerima.\n\n"
+        f"📣 Semua: {len(subs | reg)}\n✅ Terdaftar: {len(reg)}\n🕓 Belum terdaftar: {len(subs - reg)}\n\n"
+        "Pilih target:")
+    kb = InlineKeyboardMarkup([
+        [btn("📣   SEMUA", cb="adm:pt:semua", style="success")],
+        [btn("✅   USER TERDAFTAR", cb="adm:pt:terdaftar", style="primary")],
+        [btn("🕓   BELUM TERDAFTAR", cb="adm:pt:belum", style="primary")],
+        back("adm:panel"),
+    ])
+    await edit(q, teks, reply_markup=kb)
+
+
+async def promo_terima(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Admin mengirim pesan promosi -> tampilkan preview dan minta konfirmasi."""
+    m = update.message
+    ctx.user_data.pop("aksi", None)
+    target = ctx.user_data.get("promo_target", "semua")
+    uid = update.effective_user.id
+    kb_back = InlineKeyboardMarkup([back("adm:promo")])
+    ids = await penerima(target, uid)
+    if not ids:
+        await reply(m, "ℹ️ Tidak ada penerima untuk target ini.", reply_markup=kb_back)
+        return
+    try:  # preview persis seperti yang akan diterima
+        await ctx.bot.copy_message(chat_id=uid, from_chat_id=m.chat_id,
+                                   message_id=m.message_id, reply_markup=promo_markup())
+    except Exception as e:
+        await reply(m, f"❌ Pesan ini tidak bisa dipromosikan ({e}). Coba jenis pesan lain.",
+                    reply_markup=kb_back)
+        return
+    ctx.user_data["promo_msg"] = (m.chat_id, m.message_id)
+    kb = InlineKeyboardMarkup([
+        [btn("✅   KIRIM SEKARANG", cb="adm:promo_kirim", style="success")],
+        [btn("❌   BATAL", cb="adm:panel", style="danger")],
+    ])
+    await reply(m, f"📣 Promosi siap dikirim\n\nTarget: {PROMO_TARGET[target]}\n"
+                   f"Penerima: {len(ids)} orang\n\nPreview ada di atas. Kirim sekarang?",
+                reply_markup=kb)
+
+
+async def _kirim_satu(bot, uid, src, markup):
+    for _ in range(3):
+        try:
+            await bot.copy_message(chat_id=uid, from_chat_id=src[0], message_id=src[1],
+                                   reply_markup=markup)
+            return "ok"
+        except RetryAfter as e:
+            ra = e.retry_after
+            ra = ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)
+            await asyncio.sleep(ra + 1)
+        except Forbidden:
+            return "blok"
+        except BadRequest as e:
+            return "blok" if "chat not found" in str(e).lower() else "gagal"
+        except Exception as e:
+            log.info("promosi ke %s gagal: %s", uid, e)
+            return "gagal"
+    return "gagal"
+
+
+async def kirim_promosi(bot, status, src, ids, label):
+    global _promo_jalan
+    ok = blok = gagal = 0
+    total = len(ids)
+    markup = promo_markup()
+    try:
+        for i, uid in enumerate(ids, 1):
+            hasil = await _kirim_satu(bot, uid, src, markup)
+            if hasil == "ok":
+                ok += 1
+            elif hasil == "blok":
+                blok += 1
+                try:
+                    await store.rem_sub(uid)
+                except Exception:
+                    pass
+            else:
+                gagal += 1
+            await asyncio.sleep(0.05)  # patuhi batas kecepatan Telegram
+            if i % 25 == 0 and i != total:
+                try:
+                    await edit(status, f"🚀 Mengirim promosi... {i}/{total}\n✅ {ok}   🚫 {blok}   ❌ {gagal}")
+                except Exception:
+                    pass
+    except Exception as e:
+        log.error("promosi terhenti: %s", e)
+    finally:
+        _promo_jalan = False
+    teks = (f"✅ Promosi selesai\n\nTarget: {label}\n📤 Terkirim: {ok}\n"
+            f"🚫 Tidak bisa dikirim (memblokir bot / belum start): {blok}\n❌ Gagal lainnya: {gagal}")
+    try:
+        await edit(status, teks, reply_markup=InlineKeyboardMarkup([back("adm:panel")]))
+    except Exception as e:
+        log.info("laporan promosi gagal ditampilkan: %s", e)
+
+
+async def promo_mulai(q, ctx):
+    global _promo_jalan
+    uid = q.from_user.id
+    kb = InlineKeyboardMarkup([back("adm:panel")])
+    src = ctx.user_data.pop("promo_msg", None)
+    target = ctx.user_data.get("promo_target", "semua")
+    if not src:
+        await edit(q, "⚠️ Tidak ada pesan promosi. Ulangi dari menu Promosi.", reply_markup=kb)
+        return
+    if _promo_jalan:
+        await edit(q, "⏳ Masih ada promosi yang sedang dikirim, tunggu sampai selesai.", reply_markup=kb)
+        return
+    ids = await penerima(target, uid)
+    _promo_jalan = True
+    await edit(q, f"🚀 Mengirim promosi ke {len(ids)} orang...")
+    t = asyncio.create_task(kirim_promosi(ctx.bot, q.message, src, ids, PROMO_TARGET.get(target, target)))
+    _tasks.add(t)
+    t.add_done_callback(_tasks.discard)
+
+
+async def pesan_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Pesan non-perintah dari admin yang sedang menunggu input (aksi panel / isi promosi)."""
+    if update.message is None:
+        return
+    aksi = ctx.user_data.get("aksi")
+    if aksi == "promo_isi":
+        if await store.is_admin(update.effective_user.id):
+            await promo_terima(update, ctx)
+        else:
+            ctx.user_data.pop("aksi", None)
+    elif aksi:
+        await admin_input(update, ctx)
 
 
 # ======================================================================
 # Gerbang akses: hanya user terdaftar yang dilayani
 # ======================================================================
 _denied_last = {}
+
+
+def _is_start(update):
+    m = update.effective_message
+    teks = (getattr(m, "text", None) or "").split()
+    return bool(teks) and teks[0].split("@")[0] == "/start"
 
 
 async def gate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1092,25 +1321,31 @@ async def gate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if update.callback_query:
                 await update.callback_query.answer("⚠️ Database gangguan, coba lagi.", show_alert=True)
             elif update.effective_message:
-                await update.effective_message.reply_text("⚠️ Database sedang gangguan, coba lagi sebentar.")
+                await reply(update.effective_message, "⚠️ Database sedang gangguan, coba lagi sebentar.")
         except Exception:
             pass
         raise ApplicationHandlerStop
     if ok:
         try:
             await store.touch(user)
+            await store.add_sub(uid)
         except Exception as e:
             log.info("simpan info user gagal: %s", e)
         return
-    # belum terdaftar
+    # belum terdaftar: kalau dia menekan /start, catat sebagai penerima promosi
+    if _is_start(update):
+        try:
+            await store.add_sub(uid)
+        except Exception as e:
+            log.info("catat penerima promosi gagal: %s", e)
     try:
         if update.callback_query:
             await update.callback_query.answer("⛔ Access Denied", show_alert=True)
         elif update.effective_message:
             now = time.monotonic()
-            if now - _denied_last.get(uid, 0) > 30:  # jangan spam balasan
+            if now - _denied_last.get(uid, float("-inf")) > 30:  # jangan spam balasan
                 _denied_last[uid] = now
-                await update.effective_message.reply_text(
+                await reply(update.effective_message, 
                     "⛔ Access Denied\n\nKamu belum terdaftar di bot ini.\n"
                     "Kirim ID kamu ke admin supaya aksesnya dibuka:\n\n"
                     f"🆔 {uid}\n📞 @{ADMIN_USERNAME}")
@@ -1136,32 +1371,51 @@ async def tombol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if data == "menu":
         ctx.user_data.pop("aksi", None)
-        await q.edit_message_text(await teks_menu(uid, adm), reply_markup=menu_utama(adm))
+        await edit(q, await teks_menu(uid, adm), reply_markup=menu_utama(adm))
 
     elif data == "saldo":
-        await q.edit_message_text(
+        await edit(q, 
             f"💰 Saldo kamu: {await saldo_teks(uid, adm)}\n"
             f"Setiap pemakaian tool memakai {BIAYA_TOOL} saldo.\n"
             f"Isi saldo: hubungi @{ADMIN_USERNAME}",
             reply_markup=InlineKeyboardMarkup([back()]))
 
     elif data == "bantuan":
-        await q.edit_message_text(bantuan_text(uid, adm), reply_markup=InlineKeyboardMarkup([back()]))
+        await edit(q, bantuan_text(uid, adm), reply_markup=InlineKeyboardMarkup([back()]))
 
     elif data == "tools":
-        await q.edit_message_text("🧰 Pilih kategori tools:", reply_markup=kb_kategori(True))
+        await edit(q, "🧰 Pilih kategori tools:", reply_markup=kb_kategori(True))
 
     elif data.startswith("cat:"):
         cat = data.split(":", 1)[1]
-        await q.edit_message_text(daftar_kategori(cat)[:4000],
+        await edit(q, daftar_kategori(cat)[:4000],
                                   reply_markup=InlineKeyboardMarkup([back("tools")]))
 
     elif data == "adm:panel":
         ctx.user_data.pop("aksi", None)
-        await q.edit_message_text(await panel_text(), reply_markup=panel_kb(owner))
+        ctx.user_data.pop("promo_msg", None)
+        await edit(q, await panel_text(), reply_markup=panel_kb(owner))
+
+    elif data == "adm:promo":
+        ctx.user_data.pop("aksi", None)
+        await promo_menu(q, uid)
+
+    elif data.startswith("adm:pt:"):
+        target = data.split(":", 2)[2]
+        if target not in PROMO_TARGET:
+            return
+        ctx.user_data.update(aksi="promo_isi", promo_target=target)
+        ctx.user_data.pop("promo_msg", None)
+        await edit(q, f"📣 Promosi\n\nTarget: {PROMO_TARGET[target]}\n\n"
+                      "Sekarang kirim (atau forward) pesan promosinya ke sini. Bisa teks, foto, video, "
+                      "GIF, atau dokumen dengan caption. Satu pesan saja (album tidak didukung).",
+                   reply_markup=InlineKeyboardMarkup([[btn("❌   BATAL", cb="adm:panel", style="danger")]]))
+
+    elif data == "adm:promo_kirim":
+        await promo_mulai(q, ctx)
 
     elif data == "adm:list":
-        await q.edit_message_text(await daftar_user_text(),
+        await edit(q, await daftar_user_text(),
                                   reply_markup=InlineKeyboardMarkup([back("adm:panel")]))
 
     elif data.startswith("adm:"):
@@ -1173,9 +1427,9 @@ async def tombol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         ctx.user_data["aksi"] = aksi
         judul, petunjuk = ADMIN_AKSI[aksi]
-        await q.edit_message_text(
+        await edit(q, 
             f"{judul}\n\n{petunjuk}\n\nKetik balasan sekarang.",
-            reply_markup=InlineKeyboardMarkup([[btn("❌ Batal", cb="adm:panel")]]))
+            reply_markup=InlineKeyboardMarkup([[btn("❌   BATAL", cb="adm:panel", style="danger")]]))
 
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1204,7 +1458,7 @@ def main():
     for name in TOOLS:
         app.add_handler(CommandHandler(name, tool_handler))
     app.add_handler(CallbackQueryHandler(tombol))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, admin_input))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & ~filters.COMMAND, pesan_admin))
     app.add_error_handler(on_error)
     log.info("Bot berjalan...")
     app.run_polling(drop_pending_updates=True)
