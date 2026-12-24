@@ -1,5 +1,5 @@
 """
-Module: Nexa React (API NexaDev) - Hemat Limit
+Module: AUTO REACT (API NexaDev) - Hemat Limit
 Endpoint: /api/rch
 Env: NEXA_API_KEY
 """
@@ -149,7 +149,7 @@ async def cmd_nexastatus(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     sisa = MAX_PER_USER_DAY - used
     masked = (NEXA_API_KEY[:5] + "***" + NEXA_API_KEY[-3:]) if len(NEXA_API_KEY) > 8 else "***"
     await msg.reply_text(
-        f"👑 NEXA API STATUS\n\n"
+        f"👑 AUTO REACT STATUS\n\n"
         f"🌐 Base: {NEXA_API_BASE}\n"
         f"🔑 Key: {masked}\n"
         f"⏱ Cooldown: {COOLDOWN_NEXA} detik\n"
@@ -161,4 +161,4 @@ async def cmd_nexastatus(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 def register(app):
     app.add_handler(CommandHandler("react", cmd_react))
     app.add_handler(CommandHandler("nexastatus", cmd_nexastatus))
-    print("[NEXA REACT] Module loaded: /react, /nexastatus (hemat limit)")
+    print("[AUTO REACT] Module loaded: /react, /nexastatus")
