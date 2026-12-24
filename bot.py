@@ -1,5 +1,5 @@
 """
-Bot Telegram: BIMZZ Tools (Nexa API) + Saldo + Admin Panel + Nexa React (API NexaDev)
+Bot Telegram: BIMZZ Tools (Nexa API) + Saldo + Admin Panel + AUTO REACT (API NexaDev)
 Library: python-telegram-bot >= 22.7, aiohttp
 """
 import asyncio
@@ -21,7 +21,7 @@ from telegram.ext import (
     ChatMemberHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters,
 )
 
-# ─── NEXA REACT MODULE ───
+# ─── AUTO REACT MODULE ───
 import nexa_react
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -299,7 +299,7 @@ async def edit(target, text, **kw):
 
 
 # ======================================================================
-# TOOLS (katalog sama seperti sebelumnya, diringkas tanda tangan)
+# TOOLS
 # ======================================================================
 def _today(): d = datetime.now(); return f"{d.day:02d}/{d.month:02d}/{d.year}"
 def _hm(sep): return lambda: datetime.now().strftime(f"%H{sep}%M")
@@ -661,7 +661,7 @@ def menu_utama(is_admin=False):
     rows = [
         [btn("🧰   TOOLS", cb="tools", style="primary")],
         [btn("💰   SALDO SAYA", cb="saldo", style="success")],
-        [btn("👑   NEXA REACT", cb="nexa", style="primary")],
+        [btn("🔥   AUTO REACT", cb="nexa", style="primary")],   # ← UDAH DIGANTI!
         [btn("📖   CARA PAKAI", cb="bantuan", style="primary")],
     ]
     if is_admin: rows.append([btn("🛡   ADMIN PANEL", cb="adm:panel", style="primary")])
@@ -821,7 +821,7 @@ def bantuan_text(uid, admin):
          "/start - menu utama\n/menu - tampilkan menu\n/saldo - cek saldo\n"
          "/tools - daftar tools\n/upload - unggah berkas, dapat link publik (maks 20 MB)\n"
          "/id - lihat ID Telegram kamu\n\n"
-         "👑 Nexa React SMM:\n"
+         "🔥 AUTO REACT:\n"
          "/react <link> <emoji> - kirim reaction WA channel\n"
          "/nexastatus - cek status API\n\n"
          f"Setiap tool memakai {BIAYA_TOOL} saldo. Kalau tool gagal, saldo dikembalikan otomatis.\n\n"
@@ -974,7 +974,7 @@ async def listuser_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await reply(update.message, await daftar_user_text())
 
 # ======================================================================
-# PROMOSI (disingkas — fungsi sama seperti sebelumnya)
+# PROMOSI
 # ======================================================================
 PROMO_TARGET = {
     "semua": "📣 Semua (terdaftar dan belum terdaftar)",
@@ -1184,7 +1184,7 @@ async def tombol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await edit(q, "🧰 Pilih kategori tools:", reply_markup=kb_kategori(True))
     elif data == "nexa":
         await edit(q,
-            "👑 NEXA REACT — SMM Panel\n\n"
+            "🔥 AUTO REACT — Channel WA\n\n"      # ← JUDUL UDAH DIGANTI!
             "📌 Command:\n"
             "/react <link> <emoji> — Kirim reaction\n"
             "/nexastatus — Cek status API\n\n"
@@ -1262,7 +1262,7 @@ def main():
     for name in TOOLS:
         app.add_handler(CommandHandler(name, tool_handler))
 
-    # ─── NEXA REACT ───
+    # ─── AUTO REACT ───
     nexa_react.register(app)
 
     app.add_handler(CallbackQueryHandler(tombol))
