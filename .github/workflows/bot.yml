@@ -1,5 +1,3 @@
-# OPSIONAL: menjalankan bot lewat GitHub Actions (cocok untuk uji coba / repo publik).
-# Satu job maksimal 6 jam, jadi dijadwalkan ulang tiap 6 jam; bisa ada jeda singkat saat pergantian.
 name: Run Telegram Bot
 
 on:
@@ -35,3 +33,6 @@ jobs:
           STORE_NAME: ${{ secrets.STORE_NAME }}
           BANNER_URL: ${{ secrets.BANNER_URL }}
           ANIMATION_URL: ${{ secrets.ANIMATION_URL }}
+          # ─── NEXA REACT ENV ───
+          NEXA_API_BASE: ${{ secrets.NEXA_API_BASE }}
+          NEXA_API_KEY: ${{ secrets.NEXA_API_KEY }}
