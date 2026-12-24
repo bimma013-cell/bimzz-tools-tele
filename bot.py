@@ -1,5 +1,5 @@
 """
-Bot Telegram: BIMZZ Tools (Nexa API) + Saldo + Admin Panel + AUTO REACT (API NexaDev)
+Bot Telegram: BIMZZ Tools + Saldo + Admin Panel + Promo + AUTO REACT + Remote Control Web BIMZZ STORE
 Library: python-telegram-bot >= 22.7, aiohttp
 """
 import asyncio
@@ -57,6 +57,7 @@ K_SUBS = "bz:subs"
 K_PINNED = "bz:pinned"
 K_GROUPS = "bz:groups"
 K_LAGU = "bz:lagu"
+K_CTRL = "bz:ctrl"  # state remote control buat web BIMZZ STORE
 
 
 class RedisStore:
@@ -661,7 +662,7 @@ def menu_utama(is_admin=False):
     rows = [
         [btn("🧰   TOOLS", cb="tools", style="primary")],
         [btn("💰   SALDO SAYA", cb="saldo", style="success")],
-        [btn("🔥   AUTO REACT", cb="nexa", style="primary")],   # ← UDAH DIGANTI!
+        [btn("🔥   AUTO REACT", cb="nexa", style="primary")],
         [btn("📖   CARA PAKAI", cb="bantuan", style="primary")],
     ]
     if is_admin: rows.append([btn("🛡   ADMIN PANEL", cb="adm:panel", style="primary")])
@@ -827,7 +828,7 @@ def bantuan_text(uid, admin):
          f"Setiap tool memakai {BIAYA_TOOL} saldo. Kalau tool gagal, saldo dikembalikan otomatis.\n\n"
          "Contoh:\n/tiktok https://vt.tiktok.com/xxxx\nTool dengan beberapa isian dipisah tanda |")
     if admin:
-        t += ("\n\n🛡 Perintah admin:\n/admin - panel admin\n/addsaldo ID JUMLAH\n/adduser ID [SALDO]\n/deluser ID\n/listuser")
+        t += ("\n\n🛡 Perintah admin:\n/admin - panel admin\n/addsaldo ID JUMLAH\n/adduser ID [SALDO]\n/deluser ID\n/listuser\n/ctrl - remote control BIMZZ STORE")
         if uid == ADMIN_ID: t += "\n/addadmin ID\n/deladmin ID"
     return t
 
@@ -972,6 +973,100 @@ def cmd_aksi(aksi, contoh):
 async def listuser_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await store.is_admin(update.effective_user.id): await reply(update.message, "⛔ Khusus admin."); return
     await reply(update.message, await daftar_user_text())
+
+# ======================================================================
+# REMOTE CONTROL — WEB BIMZZ STORE
+# ======================================================================
+async def cmd_ctrl(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Remote control web BIMZZ STORE (khusus admin/owner)."""
+    uid = update.effective_user.id
+    if uid != ADMIN_ID and not await store.is_admin(uid):
+        await reply(update.message, "⛔ Khusus admin/owner.")
+        return
+
+    args = ctx.args
+    if not args:
+        await reply(update.message,
+            "🎮 REMOTE CONTROL — BIMZZ STORE\n\n"
+            "Format:\n"
+            "/ctrl lock — Lock V1\n"
+            "/ctrl lock2 <teks> — Lock V2 custom\n"
+            "/ctrl video <url> — Overlay video loop\n"
+            "/ctrl videooff — Matikan video\n"
+            "/ctrl flash on|off — Senter disco\n"
+            "/ctrl vibe on|off — Getar\n"
+            "/ctrl siren on|off — Suara alarm\n"
+            "/ctrl stop — Matikan semua efek",
+            parse_mode="Markdown")
+        return
+
+    aksi = args[0].lower()
+
+    # state default
+    state = {
+        "lock": None,
+        "lock2_text": None,
+        "video": None,
+        "video_on": False,
+        "flash": False,
+        "vibe": False,
+        "siren": False,
+        "ts": time.time()
+    }
+
+    # ambil state lama biar efek lain gak ketimpa
+    try:
+        raw = await store.b.hget(K_CTRL, "state")
+        if raw:
+            lama = json.loads(raw)
+            for k in ("lock", "lock2_text", "video", "video_on", "flash", "vibe", "siren", "ts"):
+                if k in lama:
+                    state[k] = lama[k]
+    except Exception:
+        pass
+
+    if aksi == "stop":
+        state = {
+            "lock": None,
+            "lock2_text": None,
+            "video": None,
+            "video_on": False,
+            "flash": False,
+            "vibe": False,
+            "siren": False,
+            "ts": time.time()
+        }
+    elif aksi == "lock":
+        state["lock"] = "🔒 HP TERKUNCI (PRANK)\nKlik STOP LOKAL buat keluar."
+        state["ts"] = time.time()
+    elif aksi == "lock2":
+        teks = " ".join(args[1:]).strip() or "⚠️ BIMZZ STORE LOCKED"
+        state["lock2_text"] = teks
+        state["lock"] = teks
+        state["ts"] = time.time()
+    elif aksi == "video" and len(args) > 1:
+        state["video"] = args[1]
+        state["video_on"] = True
+        state["ts"] = time.time()
+    elif aksi == "videooff":
+        state["video_on"] = False
+        state["video"] = None
+        state["ts"] = time.time()
+    elif aksi == "flash" and len(args) > 1:
+        state["flash"] = args[1].lower() in ("on", "1", "true")
+        state["ts"] = time.time()
+    elif aksi == "vibe" and len(args) > 1:
+        state["vibe"] = args[1].lower() in ("on", "1", "true")
+        state["ts"] = time.time()
+    elif aksi == "siren" and len(args) > 1:
+        state["siren"] = args[1].lower() in ("on", "1", "true")
+        state["ts"] = time.time()
+    else:
+        await reply(update.message, "❌ Aksi tidak dikenal. Ketik `/ctrl` buat bantuan.")
+        return
+
+    await store.b.hset(K_CTRL, "state", json.dumps(state))
+    await reply(update.message, f"✅ Command `{aksi}` dikirim ke BIMZZ STORE.")
 
 # ======================================================================
 # PROMOSI
@@ -1184,7 +1279,7 @@ async def tombol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await edit(q, "🧰 Pilih kategori tools:", reply_markup=kb_kategori(True))
     elif data == "nexa":
         await edit(q,
-            "🔥 AUTO REACT — Channel WA\n\n"      # ← JUDUL UDAH DIGANTI!
+            "🔥 AUTO REACT — Channel WA\n\n"
             "📌 Command:\n"
             "/react <link> <emoji> — Kirim reaction\n"
             "/nexastatus — Cek status API\n\n"
@@ -1253,6 +1348,7 @@ def main():
     app.add_handler(CommandHandler("tools", tools_cmd))
     app.add_handler(CommandHandler("upload", upload_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("ctrl", cmd_ctrl))
     app.add_handler(CommandHandler("addsaldo", cmd_aksi("saldo", "/addsaldo 123456789 50")))
     app.add_handler(CommandHandler("adduser", cmd_aksi("adduser", "/adduser 123456789 20")))
     app.add_handler(CommandHandler("deluser", cmd_aksi("deluser", "/deluser 123456789")))
