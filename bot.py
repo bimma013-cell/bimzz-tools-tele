@@ -403,6 +403,8 @@ TOOLS = {
     "fakecall": T("Generator", "/fakecall", ["ppurl", "name", "duration"], "img", "Fake Call (ppurl = link foto profil)"),
     "igstory": T("Generator", "/igstory-img", ["photo", "avatar", "usn", "name"], "img", "Instagram Story (photo & avatar = link gambar)"),
     "toqr": T("Generator", "/tools/toqr", ["url"], "img", "Teks/URL jadi QR"),
+    "qcwa": T("Generator", "/qcwa", ["usn", "phone", "pp", "text", "mode", "tag", "img"], "img",
+              "QC WhatsApp (pp/img = link gambar, mode = light/dark, img boleh dikosongkan)", opt={"img"}),
     # ---- Downloader ----
     "tiktok": T("Downloader", "/api/snaptik/", ["url"], "json", "Download TikTok", kind="media"),
     "ig": T("Downloader", "/api/sanapsave", ["url"], "json", "Download Instagram", kind="media"),
@@ -433,6 +435,16 @@ TOOLS = {
     # ---- Islami ----
     "quran": T("Islami", "/api/quranaudio/", ["surah"], "json", "Quran audio (nomor surat 1-114)",
                kind="media", extra={"mode": "full"}, alias={"surah": "surat"}),
+    "sholatprov": T("Islami", "/jadwalsholat/provinsi", [], "json",
+                    "Daftar provinsi (untuk /sholat & /sholatkota)", kind="daftar"),
+    "sholatkota": T("Islami", "/jadwalsholat/kabkota", ["provinsi"], "json",
+                    "Daftar kab/kota di satu provinsi (lihat /sholatprov)", kind="daftar"),
+    "sholat": T("Islami", "/jadwalsholat/jadwal", ["provinsi", "kabkota"], "json",
+                "Jadwal sholat hari ini (provinsi | kabkota, lihat /sholatprov & /sholatkota)",
+                kind="sholat", extra={"bulan": lambda: datetime.now().month, "tahun": lambda: datetime.now().year}),
+    # ---- Komik ----
+    "komik": T("Komik", "/komiku/search", ["judul"], "json",
+               "Cari judul komik (hasil berupa judul & link ke sumbernya)", kind="komik", alias={"judul": "q"}),
     # ---- Info ----
     "gempa": T("Info", "/tools/infogempa/", [], "json", "Info gempa terbaru", kind="gempa"),
     "detiknews": T("Info", "/api/detiknews", [], "json", "Berita Detik terbaru", kind="news"),
@@ -442,8 +454,9 @@ TOOLS = {
     "soundeffect": T("Hiburan", "/api/soundeffect", ["q"], "json", "Cari sound effect", kind="media"),
     "randompap": T("Hiburan", "/api/random/pap", [], "media", "Foto random"),
     "randomanime": T("Hiburan", "/api/random/anime", [], "media", "Anime random"),
+    "lahelu": T("Hiburan", "/api/lahelu", ["query"], "json", "Cari meme Lahelu"),
 }
-CATS = ["Generator", "Downloader", "Stalker", "Tools", "AI", "Islami", "Info", "Hiburan"]
+CATS = ["Generator", "Downloader", "Stalker", "Tools", "AI", "Islami", "Info", "Hiburan", "Komik"]
 
 # ======================================================================
 # Utilitas
@@ -462,9 +475,10 @@ def cooldown_ok(uid):
 def usage(cmd):
     t = TOOLS[cmd]
     defs = t.get("defaults", {})
+    opt = t.get("opt", ())
     if not t["fields"]:
         return f"/{cmd}"
-    parts = [f"[{f}]" if f in defs else f"<{f}>" for f in t["fields"]]
+    parts = [f"[{f}]" if (f in defs or f in opt) else f"<{f}>" for f in t["fields"]]
     sep = " | " if len(parts) > 1 else " "
     return f"/{cmd} " + sep.join(parts)
 
@@ -489,6 +503,7 @@ def parse_args(cmd, raw):
     t = TOOLS[cmd]
     fields = t["fields"]
     defs = t.get("defaults", {})
+    opt = t.get("opt", ())
     if not fields:
         return {}, None
     if len(fields) == 1:
@@ -500,6 +515,8 @@ def parse_args(cmd, raw):
         v = parts[i] if i < len(parts) else ""
         if not v and f in defs:
             v = defs[f]()
+        if not v and f in opt:
+            continue  # field opsional yang dikosongkan: tidak dikirim ke API
         if not v:
             return None, f"Data kurang: <{f}> belum diisi.\nContoh:\n{usage(cmd)}"
         v = norm_input(f, v)
@@ -507,7 +524,7 @@ def parse_args(cmd, raw):
             v = v.replace("/", "|")
         params[f] = v
     for k, v in t.get("extra", {}).items():
-        params[k] = v
+        params[k] = v() if callable(v) else v
     for k, a in t.get("alias", {}).items():
         if k in params:
             params[a] = params[k]
@@ -627,6 +644,62 @@ def api_error(j):
 
 
 # ======================================================================
+# Uploader (kirim berkas -> dapat link publik)
+# ======================================================================
+UPLOAD_URL = "https://clooud.my.id/uploder/"
+UPLOAD_MAX = 20 * 1024 * 1024  # batas unduh berkas Telegram lewat Bot API biasa
+
+
+async def upload_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not cooldown_ok(uid):
+        await reply(update.message, f"⏳ Tunggu {COOLDOWN} detik sebelum memakai tool lagi.")
+        return
+    ctx.user_data["aksi"] = "upload_tunggu"
+    await reply(update.message,
+        "📤 Kirim berkasnya sekarang (gambar/video/audio/dokumen), maks 20 MB.\n"
+        "Nanti dibalas berupa link publik yang bisa dibagikan.")
+
+
+async def upload_terima(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data.pop("aksi", None)
+    msg = update.message
+    f, fname = None, "file"
+    if msg.document:
+        f, fname = msg.document, msg.document.file_name or "file"
+    elif msg.photo:
+        f, fname = msg.photo[-1], "foto.jpg"
+    elif msg.video:
+        f, fname = msg.video, msg.video.file_name or "video.mp4"
+    elif msg.audio:
+        f, fname = msg.audio, msg.audio.file_name or "audio.mp3"
+    elif msg.voice:
+        f, fname = msg.voice, "voice.ogg"
+    else:
+        await reply(msg, "Itu bukan berkas. Kirim gambar/video/audio/dokumen, atau ketik /upload lagi untuk batal.")
+        return
+    if (f.file_size or 0) > UPLOAD_MAX:
+        await reply(msg, "❌ Berkas melebihi 20 MB.")
+        return
+    wait = await reply(msg, "⏳ Mengunggah...")
+    try:
+        tgfile = await f.get_file()
+        data = bytes(await tgfile.download_as_bytearray())
+        form = aiohttp.FormData()
+        form.add_field("files[]", data, filename=fname)
+        async with aiohttp.ClientSession() as s:
+            async with s.post(UPLOAD_URL, data=form, timeout=aiohttp.ClientTimeout(total=120)) as r:
+                j = await r.json(content_type=None)
+        fo = (j.get("files") or [{}])[0] if isinstance(j, dict) else {}
+        if not isinstance(j, dict) or not j.get("success") or not fo.get("url"):
+            raise RuntimeError((isinstance(j, dict) and (j.get("error") or j.get("message"))) or "Upload gagal")
+        await edit(wait, f"✅ Berhasil diunggah!\n🔗 {fo['url']}")
+    except Exception as e:
+        log.warning("upload gagal: %s", e)
+        await edit(wait, f"❌ Gagal mengunggah: {e}")
+
+
+# ======================================================================
 # Handler tools
 # ======================================================================
 async def tool_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -733,6 +806,60 @@ async def render_json(update, t, j):
                 if title and link:
                     lines.append(f"• {title}\n{link}")
         await reply(msg, "\n\n".join(lines) if lines else "Tidak ada berita.",
+                             link_preview_options=LinkPreviewOptions(is_disabled=True))
+        return
+
+    if kind == "daftar":
+        items = j.get("data") or j.get("result") or j.get("list") or []
+        if isinstance(items, dict):
+            items = items.get("data") or items.get("list") or []
+        teks = [x if isinstance(x, str) else (x.get("name") or x.get("title") or x.get("nama") or "")
+                for x in items if isinstance(x, (str, dict))]
+        teks = [t2 for t2 in teks if t2]
+        await reply(msg, "\n".join(f"• {t2}" for t2 in teks[:150]) if teks else "Data tidak ditemukan.")
+        return
+
+    if kind == "sholat":
+        d = j.get("data") if isinstance(j.get("data"), dict) else j
+        jadwal = d.get("jadwal") or d.get("data") or []
+        if not isinstance(jadwal, list) or not jadwal:
+            await reply(msg, "Jadwal tidak ditemukan. Cek ejaan provinsi/kabkota lewat /sholatprov & /sholatkota.")
+            return
+        today = datetime.now()
+        key = today.strftime("%Y-%m-%d")
+        row = next((r for r in jadwal if isinstance(r, dict) and
+                    (r.get("tanggal_lengkap") == key or str(r.get("tanggal", "")).strip() == str(today.day))), None)
+        row = row or (jadwal[min(today.day, len(jadwal)) - 1] if isinstance(jadwal[0], dict) else None)
+        if not row:
+            await reply(msg, "Jadwal tidak ditemukan untuk tanggal ini.")
+            return
+        waktu = [("imsak", "Imsak"), ("subuh", "Subuh"), ("terbit", "Terbit"), ("dhuha", "Dhuha"),
+                 ("dzuhur", "Dzuhur"), ("ashar", "Ashar"), ("maghrib", "Maghrib"), ("isya", "Isya")]
+        lokasi = f"{d.get('kabkota', '')}, {d.get('provinsi', '')}".strip(", ")
+        lines = [f"{label}: {row.get(k, '-')}" for k, label in waktu]
+        await reply(msg,
+            f"🕌 Jadwal Sholat — {lokasi}\n{row.get('hari', '')}, {row.get('tanggal', '')} "
+            f"{d.get('bulan_nama', '')} {d.get('tahun', '')}\n\n" + "\n".join(lines))
+        return
+
+    if kind == "komik":
+        items = j.get("data") if isinstance(j.get("data"), list) else (j.get("results") or j.get("result") or [])
+        if isinstance(items, dict):
+            items = items.get("data") or items.get("list") or []
+        items = [x for x in items if isinstance(x, dict) and (x.get("title") or x.get("name"))] if isinstance(items, list) else []
+        if not items:
+            await reply(msg, "Tidak ada komik ditemukan untuk judul itu.")
+            return
+        lines = []
+        for x in items[:10]:
+            judul = x.get("title") or x.get("name")
+            link = x.get("link") or x.get("url") or x.get("href") or ""
+            latest = x.get("latestChapter") or x.get("latest_chapter") or x.get("chapter") or ""
+            baris = f"• {judul}" + (f" ({latest})" if latest else "")
+            if link:
+                baris += f"\n  {link}"
+            lines.append(baris)
+        await reply(msg, "📚 Hasil pencarian komik:\n\n" + "\n".join(lines),
                              link_preview_options=LinkPreviewOptions(is_disabled=True))
         return
 
@@ -1053,7 +1180,8 @@ def bantuan_text(uid, admin):
     t = (
         "📖 Cara Pakai\n\n"
         "/start - menu utama\n/menu - tampilkan menu\n/saldo - cek saldo\n"
-        "/tools - daftar tools\n/id - lihat ID Telegram kamu\n\n"
+        "/tools - daftar tools\n/upload - unggah berkas, dapat link publik (maks 20 MB)\n"
+        "/id - lihat ID Telegram kamu\n\n"
         f"Setiap tool memakai {BIAYA_TOOL} saldo. Kalau tool gagal, saldo dikembalikan otomatis.\n\n"
         "Contoh:\n/tiktok https://vt.tiktok.com/xxxx\n"
         "Tool dengan beberapa isian dipisah tanda |"
@@ -1073,11 +1201,13 @@ async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 def daftar_kategori(cat):
     rows = [f"{usage(k)}\n   ↳ {v['desc']}" for k, v in TOOLS.items() if v["cat"] == cat]
+    if cat == "Tools":
+        rows.append("/upload\n   ↳ Unggah berkas (gambar/video/audio/dokumen), dapat link publik (maks 20 MB)")
     return f"🧰 {cat}\n\n" + "\n".join(rows)
 
 
 ICON = {"Generator": "🎨", "Downloader": "📥", "Stalker": "🔎", "Tools": "🧰",
-        "AI": "🤖", "Islami": "🕌", "Info": "📰", "Hiburan": "🎉"}
+        "AI": "🤖", "Islami": "🕌", "Info": "📰", "Hiburan": "🎉", "Komik": "📚"}
 
 
 def kb_kategori(with_back=False):
@@ -1522,6 +1652,8 @@ async def pesan_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await lagu_terima(update, ctx)
         else:
             ctx.user_data.pop("aksi", None)
+    elif aksi == "upload_tunggu":
+        await upload_terima(update, ctx)
     elif aksi:
         await admin_input(update, ctx)
 
@@ -1716,6 +1848,7 @@ def main():
     app.add_handler(CommandHandler("saldo", saldo_cmd))
     app.add_handler(CommandHandler("id", id_cmd))
     app.add_handler(CommandHandler("tools", tools_cmd))
+    app.add_handler(CommandHandler("upload", upload_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("addsaldo", cmd_aksi("saldo", "/addsaldo 123456789 50")))
     app.add_handler(CommandHandler("adduser", cmd_aksi("adduser", "/adduser 123456789 20")))
